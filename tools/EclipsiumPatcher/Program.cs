@@ -113,21 +113,21 @@ var setMipLimitDef = qualType.Methods.FirstOrDefault(m => m.Name == "set_globalT
             il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldc_I4, 512), il.Create(OpCodes.Stfld, fMainShRes),
             il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldc_I4_0), il.Create(OpCodes.Stfld, fSoftShadows),
             il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldc_I4_1), il.Create(OpCodes.Stfld, fCascades),
-            il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldc_R4, 12.0f), il.Create(OpCodes.Stfld, fShadowDist),
+            il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldc_R4, 9.5f), il.Create(OpCodes.Stfld, fShadowDist),
             il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldc_I4_1), il.Create(OpCodes.Stfld, fSrpBatcher),
-            // Low-RAM (< 1800 MB, e.g. TrimUI Smart Pro S 1 GB): disable shadows + mip limit 2 (16x less 3D tex VRAM)
+            // Low-RAM (< 1800 MB, e.g. TrimUI Smart Pro S 1 GB): disable shadows + mip limit 1 (combined with 0.5x >=512px textures = 16x less VRAM)
             il.Create(OpCodes.Call, getSysMemRef),
             il.Create(OpCodes.Ldc_I4, 1800),
             il.Create(OpCodes.Bge, first),
             il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldc_I4_0), il.Create(OpCodes.Stfld, fMainShadows),
             il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldc_I4_0), il.Create(OpCodes.Stfld, fAddShadows),
             il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldc_R4, 0.0f), il.Create(OpCodes.Stfld, fShadowDist),
-            il.Create(OpCodes.Ldc_I4_2), il.Create(OpCodes.Call, setMipLimitRef),
+            il.Create(OpCodes.Ldc_I4_1), il.Create(OpCodes.Call, setMipLimitRef),
         };
         foreach (var op in seq) il.InsertBefore(first, op);
         createPipe.Body.OptimizeMacros();
         patched++;
-        Console.WriteLine("[EclipsiumPatcher] Patched UniversalRenderPipelineAsset.CreatePipeline (Forward+ 12m/512 hard shadows, SRP Batcher ON; <1800MB: no shadows + mip2)");
+        Console.WriteLine("[EclipsiumPatcher] Patched UniversalRenderPipelineAsset.CreatePipeline (Forward+ 9.5m/512 hard shadows, SRP Batcher ON; <1800MB: no shadows + mip1)");
     }
 
     if (patched > 0) SaveAsm(asm, path);
@@ -265,6 +265,148 @@ var setMipLimitDef = qualType.Methods.FirstOrDefault(m => m.Name == "set_globalT
                 }
             }
         }
+        // 3b-2. Bootstrap EclipsiumPort.RuntimeOptimizer.EnsureInitialized() from SceneController.OnEnable
+        var optType = sAsm.MainModule.GetType("EclipsiumPort.RuntimeOptimizer");
+        var optInitDef = optType?.Methods.FirstOrDefault(x => x.Name == "EnsureInitialized" && x.Parameters.Count == 0);
+        var scTypeBoot = asm.MainModule.GetType("SceneController");
+        var scOnEnable = scTypeBoot?.Methods.FirstOrDefault(x => x.Name == "OnEnable" && x.Parameters.Count == 0);
+        if (optInitDef != null && scOnEnable != null && scOnEnable.HasBody)
+        {
+            bool hasOpt = scOnEnable.Body.Instructions.Any(x =>
+                x.Operand is MethodReference mr && mr.Name == "EnsureInitialized" && mr.DeclaringType.Name == "RuntimeOptimizer");
+            if (!hasOpt)
+            {
+                var optInitRef = asm.MainModule.ImportReference(optInitDef);
+                scOnEnable.Body.SimplifyMacros();
+                var ilO = scOnEnable.Body.GetILProcessor();
+                ilO.InsertBefore(scOnEnable.Body.Instructions[0], ilO.Create(OpCodes.Call, optInitRef));
+                scOnEnable.Body.OptimizeMacros();
+                patched++;
+                Console.WriteLine("[EclipsiumPatcher] Hooked SceneController.OnEnable -> RuntimeOptimizer.EnsureInitialized");
+            }
+        }
+
+        // 3b-3. Hook CutsceneData & CutsceneController -> EclipsiumPort.CutsceneStreamer (streams 5 cutscenes from cutscenes.pak)
+        var csType = sAsm.MainModule.GetType("EclipsiumPort.CutsceneStreamer");
+        var csGetCountDef = csType?.Methods.FirstOrDefault(x => x.Name == "GetFrameCount");
+        var csApplyDef = csType?.Methods.FirstOrDefault(x => x.Name == "ApplyFrame");
+        var csEndDef = csType?.Methods.FirstOrDefault(x => x.Name == "OnEndCutscene");
+        var cdType = asm.MainModule.GetType("CutsceneData");
+        var ccType = asm.MainModule.GetType("CutsceneController");
+        if (csGetCountDef != null && csApplyDef != null && csEndDef != null && cdType != null && ccType != null)
+        {
+            var csGetCountRef = asm.MainModule.ImportReference(csGetCountDef);
+            var csApplyRef = asm.MainModule.ImportReference(csApplyDef);
+            var csEndRef = asm.MainModule.ImportReference(csEndDef);
+
+            // Replace Texture2DArray.get_depth() -> CutsceneStreamer.GetFrameCount(Texture2DArray)
+            // in CutsceneData.GetStopSnapShotFrame and CutsceneController.UpdateCutsceneFrame
+            foreach (var m in new[] {
+                cdType.Methods.FirstOrDefault(x => x.Name == "GetStopSnapShotFrame"),
+                ccType.Methods.FirstOrDefault(x => x.Name == "UpdateCutsceneFrame")
+            })
+            {
+                if (m == null || !m.HasBody) continue;
+                var ins = m.Body.Instructions;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    if ((ins[i].OpCode == OpCodes.Callvirt || ins[i].OpCode == OpCodes.Call) &&
+                        ins[i].Operand is MethodReference mr &&
+                        mr.Name == "get_depth" && mr.DeclaringType.Name == "Texture2DArray")
+                    {
+                        ins[i].OpCode = OpCodes.Call;
+                        ins[i].Operand = csGetCountRef;
+                        patched++;
+                        Console.WriteLine($"[EclipsiumPatcher] Hooked {m.DeclaringType.Name}.{m.Name} get_depth -> CutsceneStreamer.GetFrameCount");
+                    }
+                }
+            }
+
+            var fDisplay = ccType.Fields.First(f => f.Name == "cutsceneDisplay");
+            var fMat = ccType.Fields.First(f => f.Name == "cutsceneMaterial");
+            var fData = ccType.Fields.First(f => f.Name == "cutsceneData");
+            var fCurFrame = ccType.Fields.First(f => f.Name == "currentFrameIndex");
+            var fArr = cdType.Fields.First(f => f.Name == "cutsceneArray");
+
+            // In PrepareCutscene(): right before InitializeAudio(), apply frame 0 via CutsceneStreamer
+            var prepM = ccType.Methods.FirstOrDefault(x => x.Name == "PrepareCutscene" && x.Parameters.Count == 0);
+            if (prepM != null && prepM.HasBody && !prepM.Body.Instructions.Any(x => x.Operand is MethodReference mr && mr.Name == "ApplyFrame"))
+            {
+                var initAudioCall = prepM.Body.Instructions.FirstOrDefault(x =>
+                    x.Operand is MethodReference mr && mr.Name == "InitializeAudio");
+                if (initAudioCall != null)
+                {
+                    // Anchor on `ldarg.0` immediately preceding `call InitializeAudio`
+                    int idx = prepM.Body.Instructions.IndexOf(initAudioCall);
+                    var anchor = (idx > 0 && prepM.Body.Instructions[idx - 1].OpCode == OpCodes.Ldarg_0)
+                        ? prepM.Body.Instructions[idx - 1]
+                        : initAudioCall;
+                    prepM.Body.SimplifyMacros();
+                    var il = prepM.Body.GetILProcessor();
+                    var seq = new[]
+                    {
+                        il.Create(OpCodes.Ldarg_0),
+                        il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldfld, fDisplay),
+                        il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldfld, fMat),
+                        il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldfld, fData), il.Create(OpCodes.Ldfld, fArr),
+                        il.Create(OpCodes.Ldc_I4_0),
+                        il.Create(OpCodes.Call, csApplyRef),
+                        il.Create(OpCodes.Stfld, fMat),
+                    };
+                    foreach (var op in seq) il.InsertBefore(anchor, op);
+                    prepM.Body.OptimizeMacros();
+                    patched++;
+                    Console.WriteLine("[EclipsiumPatcher] Hooked CutsceneController.PrepareCutscene -> CutsceneStreamer.ApplyFrame(0)");
+                }
+            }
+
+            // In UpdateCutsceneFrame(): right after cutsceneMaterial.SetFloat("_Frame", currentFrameIndex), apply frame
+            var updM = ccType.Methods.FirstOrDefault(x => x.Name == "UpdateCutsceneFrame" && x.Parameters.Count == 0);
+            if (updM != null && updM.HasBody && !updM.Body.Instructions.Any(x => x.Operand is MethodReference mr && mr.Name == "ApplyFrame"))
+            {
+                var setFloatCall = updM.Body.Instructions.FirstOrDefault(x =>
+                    x.Operand is MethodReference mr && mr.Name == "SetFloat");
+                if (setFloatCall != null)
+                {
+                    updM.Body.SimplifyMacros();
+                    var il = updM.Body.GetILProcessor();
+                    var seq = new[]
+                    {
+                        il.Create(OpCodes.Ldarg_0),
+                        il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldfld, fDisplay),
+                        il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldfld, fMat),
+                        il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldfld, fData), il.Create(OpCodes.Ldfld, fArr),
+                        il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldfld, fCurFrame),
+                        il.Create(OpCodes.Call, csApplyRef),
+                        il.Create(OpCodes.Stfld, fMat),
+                    };
+                    Instruction cursor = setFloatCall;
+                    foreach (var op in seq)
+                    {
+                        il.InsertAfter(cursor, op);
+                        cursor = op;
+                    }
+                    updM.Body.OptimizeMacros();
+                    patched++;
+                    Console.WriteLine("[EclipsiumPatcher] Hooked CutsceneController.UpdateCutsceneFrame -> CutsceneStreamer.ApplyFrame");
+                }
+            }
+
+            // In EndCutscene(): clear display texture when ending cutscene
+            var endM = ccType.Methods.FirstOrDefault(x => x.Name == "EndCutscene" && x.Parameters.Count == 0);
+            if (endM != null && endM.HasBody && !endM.Body.Instructions.Any(x => x.Operand is MethodReference mr && mr.Name == "OnEndCutscene"))
+            {
+                var lastRet = endM.Body.Instructions.Last(x => x.OpCode == OpCodes.Ret);
+                endM.Body.SimplifyMacros();
+                var il = endM.Body.GetILProcessor();
+                il.InsertBefore(lastRet, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(lastRet, il.Create(OpCodes.Ldfld, fDisplay));
+                il.InsertBefore(lastRet, il.Create(OpCodes.Call, csEndRef));
+                endM.Body.OptimizeMacros();
+                patched++;
+                Console.WriteLine("[EclipsiumPatcher] Hooked CutsceneController.EndCutscene -> CutsceneStreamer.OnEndCutscene");
+            }
+        }
     }
 
     // 3c. Silence offline Steam achievement error spam (was logging stack trace every frame!)
@@ -372,17 +514,52 @@ var setMipLimitDef = qualType.Methods.FirstOrDefault(m => m.Name == "set_globalT
                 .FirstOrDefault(mr => mr != null && mr.Name == "EnqueuePass");
             if (enqueueRef != null)
             {
+                // Gate FogPass on render.cameraData.postProcessEnabled so OverlayCamera & OutPutCam
+                // never allocate a temporary RT or run 2 redundant full-screen Fog blits.
+                var rendDataRef = ((ByReferenceType)pprAdd.Parameters[1].ParameterType).ElementType;
+                var rendDataDef = rendDataRef.Resolve();
+                var fCameraData = rendDataDef.Fields.First(f => f.Name == "cameraData");
+                var camDataDef = fCameraData.FieldType.Resolve();
+                var fPostEnabled = camDataDef.Fields.First(f => f.Name == "postProcessEnabled");
+                var fCameraDataRef = asm.MainModule.ImportReference(fCameraData);
+                var fPostEnabledRef = asm.MainModule.ImportReference(fPostEnabled);
+
                 pprAdd.Body.Variables.Clear();
                 pprAdd.Body.ExceptionHandlers.Clear();
                 pprAdd.Body.Instructions.Clear();
                 var ilA = pprAdd.Body.GetILProcessor();
+                var retOp = ilA.Create(OpCodes.Ret);
+                ilA.Append(ilA.Create(OpCodes.Ldarg_2));
+                ilA.Append(ilA.Create(OpCodes.Ldflda, fCameraDataRef));
+                ilA.Append(ilA.Create(OpCodes.Ldfld, fPostEnabledRef));
+                ilA.Append(ilA.Create(OpCodes.Brfalse_S, retOp));
                 ilA.Append(ilA.Create(OpCodes.Ldarg_1));
                 ilA.Append(ilA.Create(OpCodes.Ldarg_0));
                 ilA.Append(ilA.Create(OpCodes.Ldfld, fFog));
                 ilA.Append(ilA.Create(OpCodes.Callvirt, enqueueRef));
-                ilA.Append(ilA.Create(OpCodes.Ret));
+                ilA.Append(retOp);
                 patched++;
-                Console.WriteLine("[EclipsiumPatcher] Stripped missing-shader FilmPass & PrincessPass from PPRenderFeature (kept FogPass)");
+                Console.WriteLine("[EclipsiumPatcher] Stripped missing-shader FilmPass & PrincessPass from PPRenderFeature (kept FogPass gated on postProcessEnabled)");
+            }
+        }
+    }
+
+    // 3f. Downscale Portal RenderTexture from 960x540 -> 320x180 (matches Main Camera ScreenTex; 9x less fillrate & VRAM)
+    var portalT = asm.MainModule.GetType("Portal");
+    var createMats = portalT?.Methods.FirstOrDefault(m => m.Name == "CreateMaterials" && m.Parameters.Count == 0);
+    if (createMats != null && createMats.HasBody)
+    {
+        var ins = createMats.Body.Instructions;
+        for (int i = 0; i + 2 < ins.Count; i++)
+        {
+            if (ins[i].OpCode == OpCodes.Ldc_I4 && ins[i].Operand is int w && w == 960 &&
+                ins[i + 1].OpCode == OpCodes.Ldc_I4 && ins[i + 1].Operand is int h && h == 540)
+            {
+                ins[i].Operand = 320;
+                ins[i + 1].Operand = 180;
+                patched++;
+                Console.WriteLine("[EclipsiumPatcher] Downscaled Portal.CreateMaterials RenderTexture 960x540 -> 320x180");
+                break;
             }
         }
     }

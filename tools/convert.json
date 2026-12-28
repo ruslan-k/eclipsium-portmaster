@@ -1,11 +1,15 @@
 {
   "shaders": {"from": ["d3d11"]},
   "textures": {
-    "scale": 1.0,
+    "scale": 0.5,
+    "keep_max": 320,
     "block": [6, 6],
     "quality": "fast",
-    "sharp_names": "SDF|tmpro|Font|Gradient|Cursor|alagard|bayer|pallet|Palette",
+    "sharp_names": "SDF|tmpro|Font|font_|Gradient|gradient|alagard|bayer|pallet|Palette|XBOX_GLYPHS|Eclipsium_logo|Housefire|FMOD Logo|Splash Screen|AreaTex|SearchTex|vertex_animation",
     "scale_sharp": 1.0,
-    "sharp_block": [4, 4]
+    "sharp_block": [4, 4],
+    "exact_names": "vertex_animation|AreaTex|SearchTex",
+    "readable": "convert",
+    "readable_keep": "SplatAlpha"
   }
 }

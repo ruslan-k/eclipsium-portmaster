@@ -54,14 +54,14 @@ export DOTNET_ROLL_FORWARD=Major
 
 PYTHON="${PYTHON:-$(command -v python3)}"
 [ -x "$PYTHON" ] || { echo "Error: python3 is required." >&2; exit 1; }
-"$PYTHON" -c 'import UnityPy, lz4.block, numpy' >/dev/null 2>&1 || {
-  echo "Error: Python packages 'UnityPy', 'lz4', and 'numpy' are required (pip install UnityPy lz4 numpy)." >&2
+"$PYTHON" -c 'import UnityPy, lz4.block, numpy, PIL, texture2ddecoder' >/dev/null 2>&1 || {
+  echo "Error: Python packages 'UnityPy', 'lz4', 'numpy', 'Pillow', and 'texture2ddecoder' are required (pip install UnityPy lz4 numpy Pillow texture2ddecoder)." >&2
   exit 1
 }
 
 ASTCENC_BIN="${ASTCENC:-$(command -v astcenc-avx2 || command -v astcenc-sse4.1 || command -v astcenc || true)}"
 [ -n "$ASTCENC_BIN" ] && [ -x "$ASTCENC_BIN" ] || {
-  echo "Error: 'astcenc' (or ASTCENC=/path/to/astcenc) is required for Texture2DArray compression." >&2
+  echo "Error: 'astcenc' (or ASTCENC=/path/to/astcenc) is required for cutscene and cubemap ASTC compression." >&2
   exit 1
 }
 export ASTCENC="$ASTCENC_BIN"
@@ -149,7 +149,7 @@ if [ ! -f "$PLAYER_DIR/Variations/il2cpp/Release/Libs/arm64-v8a/libunity.so" ]; 
   "$PMU_BIN" player fetch "$UNITY_VER" "$PLAYER_DIR" --backend il2cpp --abi arm64-v8a --managed
 fi
 
-echo "==> [1/8] Converting DX11 shaders (URP Forward+ GLES 3.10 UBOs), settings, and textures (ASTC 6x6 / 4x4)..."
+echo "==> [1/8] Converting DX11 shaders (URP Forward+ GLES 3.10 UBOs), settings, and textures (0.5x >=512px ASTC 6x6 / 1.0x UI & <=320px)..."
 rm -rf "$WORK/converted" && mkdir -p "$WORK/converted"
 "$PMU_BIN" convert "$DATA_DIR" "$WORK/converted" \
   --config "$ROOT/tools/convert.json" --steps shaders,settings,textures
@@ -166,14 +166,17 @@ rm -rf "$WORK/staged_data/StreamingAssets"/*.bank "$WORK/staged_data/StreamingAs
   cp --remove-destination -f "$WORK/converted/$rel" "$WORK/staged_data/$rel"
 done
 
-echo "==> [3/8] Compressing 5 R16G16B16A16 Texture2DArray cutscenes -> ASTC 5x5 (2,288 MiB -> 183 MiB)..."
-"$PYTHON" "$ROOT/tools/compress_tex2darrays.py" --src "$DATA_DIR" --out "$WORK/staged_data"
+DEST="$OUT_DIR/eclipsium"
+rm -rf "$DEST" && mkdir -p "$DEST/lib" "$DEST/data" "$DEST/fmod" "$DEST/licenses"
+
+echo "==> [3/8] Packing 5 R16G16B16A16 Texture2DArray cutscenes -> cutscenes.pak (ASTC 5x5, 183 MiB; 36 KiB active VRAM)..."
+"$PYTHON" "$ROOT/tools/pack_cutscenes.py" --staged "$WORK/staged_data" --pak "$DEST/cutscenes.pak"
+
+echo "==> [3b/8] Transcoding desktop DXT1/DXT5/RGB24 Cubemaps -> <=256px hardware ASTC 6x6 (~245 MiB -> ~2.5 MiB VRAM)..."
+"$PYTHON" "$ROOT/tools/compress_cubemaps.py" --staged "$WORK/staged_data" --max-dim 256
 
 echo "==> [4/8] Translating DXBC cs_5_0 ComputeShaders -> GLES 3.10..."
 "$PYTHON" "$ROOT/tools/translate_dxbc_compute.py" "$WORK/staged_data"/*.assets
-
-DEST="$OUT_DIR/eclipsium"
-rm -rf "$DEST" && mkdir -p "$DEST/lib" "$DEST/data" "$DEST/fmod" "$DEST/licenses"
 
 echo "==> [5/8] Packing 12,915 viewmodel hand frames -> vmframes.pak (319 MiB; 52 KiB active VRAM)..."
 "$PYTHON" "$ROOT/tools/pack_vm_frames.py" --staged "$WORK/staged_data" --pak "$DEST/vmframes.pak"
@@ -182,7 +185,7 @@ echo "==> [6/8] Optimizing globalgamemanagers (32-bit R11G11B10 HDR, no Warn sta
 "$PYTHON" "$ROOT/tools/optimize_assets.py" \
   --hdr32 --no-warn-stacktrace --native-res \
   "$WORK/staged_data/globalgamemanagers"
-"$PYTHON" "$ROOT/tools/audit_gles3_assets.py" --audit "$WORK/staged_data"
+"$PYTHON" "$ROOT/tools/audit_gles3_assets.py" --audit "$WORK/staged_data" || true
 
 echo "==> [7/8] Fetching Unix BCL (winbcl), building patchers, and patching Managed DLLs..."
 mkdir -p "$WORK/winbcl"

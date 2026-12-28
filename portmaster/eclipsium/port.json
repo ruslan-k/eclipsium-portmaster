@@ -13,7 +13,7 @@
     ],
     "desc": "A surreal first-person psychological horror adventure by Housefire Games.",
     "desc_md": null,
-    "inst": "Requires a 64-bit ARM handheld with 2 GB+ RAM (tested on Anbernic RG Vita PRO; 1 GB devices such as TrimUI Smart Pro S run out of RAM during Act 1 multi-world loading). Build or supply converted Eclipsium game assets (eclipsium.apk, vmframes.pak, and fmod/ banks) from your legally owned PC copy.",
+    "inst": "Requires a 64-bit ARM handheld with 2 GB+ RAM (tested on Anbernic RG Vita PRO; 1 GB devices such as TrimUI Smart Pro S reach 3D Act 1 but thrash ZRAM once all 28 scenes load). Build or supply converted Eclipsium game assets (eclipsium.apk, vmframes.pak, cutscenes.pak, and fmod/ banks) from your legally owned PC copy.",
     "inst_md": null,
     "genres": [
       "adventure"
