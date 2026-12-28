@@ -1,0 +1,43 @@
+{
+  "version": 4,
+  "name": "eclipsium.zip",
+  "items": [
+    "Eclipsium.sh",
+    "eclipsium"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "Eclipsium",
+    "porter": [
+      "ruslan-k"
+    ],
+    "desc": "A surreal first-person psychological horror adventure by Housefire Games.",
+    "desc_md": null,
+    "inst": "Requires a 64-bit ARM handheld with 2 GB+ RAM (tested on Anbernic RG Vita PRO; 1 GB devices such as TrimUI Smart Pro S run out of RAM during Act 1 multi-world loading). Build or supply converted Eclipsium game assets (eclipsium.apk, vmframes.pak, and fmod/ banks) from your legally owned PC copy.",
+    "inst_md": null,
+    "genres": [
+      "adventure"
+    ],
+    "image": null,
+    "rtr": false,
+    "exp": false,
+    "runtime": [],
+    "store": [
+      {
+        "name": "Steam",
+        "gameurl": "https://store.steampowered.com/app/2419670/Eclipsium/",
+        "developerurl": ""
+      }
+    ],
+    "availability": "full",
+    "reqs": [
+      "power",
+      "hires",
+      "!lowres"
+    ],
+    "arch": [
+      "aarch64"
+    ],
+    "min_glibc": ""
+  }
+}

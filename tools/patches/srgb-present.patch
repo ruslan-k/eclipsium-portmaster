@@ -1,0 +1,370 @@
+diff --git a/runtime/android/egl_glue.c b/runtime/android/egl_glue.c
+index 05cfdf8..2a51930 100644
+--- a/runtime/android/egl_glue.c
++++ b/runtime/android/egl_glue.c
+@@ -539,6 +539,7 @@ static EGLSurface host_eglCreateWindowSurface(EGLDisplay d, EGLConfig cfg, void
+     static int warned;
+     for (const EGLint *a = attribs; a && a[0] != EGL_NONE && !warned; a += 2)
+         if (a[0] == EGL_GL_COLORSPACE_KHR && a[1] == EGL_GL_COLORSPACE_SRGB_KHR) {
++            if (g_host.srgb) break;
+             EGLint cs = 0;
+             if (!real.QuerySurface || !real.QuerySurface(d, host_real_surface(), EGL_GL_COLORSPACE_KHR, &cs)) cs = 0;
+             if (real.GetError) real.GetError();
+@@ -590,6 +591,10 @@ static EGLBoolean host_eglQuerySurface(EGLDisplay d, EGLSurface s, EGLint attr,
+ {
+     if (!ensure() || !real.QuerySurface) return EGL_FALSE;
+     if (host_dpy(d) && s == HOST_SURFACE) {
++        if (value && g_host.srgb && attr == EGL_GL_COLORSPACE_KHR) {
++            *value = EGL_GL_COLORSPACE_SRGB_KHR;
++            return EGL_TRUE;
++        }
+         if (value && g_host.width > 0 && (attr == EGL_WIDTH || attr == EGL_HEIGHT)) {
+             *value = attr == EGL_WIDTH ? g_host.width : g_host.height;
+             return EGL_TRUE;
+diff --git a/runtime/android/egl_glue.h b/runtime/android/egl_glue.h
+index aa793e7..c490e8b 100644
+--- a/runtime/android/egl_glue.h
++++ b/runtime/android/egl_glue.h
+@@ -82,6 +82,9 @@ typedef struct egl_host_display {
+     // the size eglQuerySurface reports for the host surface (0: the surface's own): Unity draws a
+     // frame this size into the lower left of the surface, which the host scales up before the swap
+     int width, height;
++    // nonzero when the host's offscreen framebuffer 0 is sRGB (GL_SRGB8_ALPHA8) even though the
++    // real EGL window surface is linear (e.g. KMSDRM GBM rejecting EGL_GL_COLORSPACE_SRGB_KHR)
++    int srgb;
+ } egl_host_display;
+ 
+ // Set before Unity's first EGL call (NULL: none, the default; Mali fbdev / UA_EGL_PBUFFER path).
+diff --git a/runtime/host/display.c b/runtime/host/display.c
+index d5dd611..25ffa41 100644
+--- a/runtime/host/display.c
++++ b/runtime/host/display.c
+@@ -23,6 +23,7 @@
+ // framebuffer may not overlap), or with UA_ASPECT in the middle of it, black around it. GLES 3.
+ #define GL_TEXTURE_2D 0x0DE1
+ #define GL_RGBA8 0x8058
++#define GL_SRGB8_ALPHA8 0x8C43
+ #define GL_RGBA 0x1908
+ #define GL_UNSIGNED_BYTE 0x1401
+ #define GL_LINEAR 0x2601
+@@ -111,9 +112,11 @@ static int scale_setup(void)
+     G.GetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+     G.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+     G.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
++    int color_fmt = (getenv("UA_DISPLAY_SRGB") && atoi(getenv("UA_DISPLAY_SRGB")) > 0)
++        ? GL_SRGB8_ALPHA8 : GL_RGBA8;
+     G.GenTextures(1, &tex);
+     G.BindTexture(GL_TEXTURE_2D, tex);
+-    G.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_srw, g_srh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++    G.TexImage2D(GL_TEXTURE_2D, 0, color_fmt, g_srw, g_srh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+     G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+     G.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+     G.GenFramebuffers(1, &g_sfbo);
+diff --git a/runtime/host/display_sdl.c b/runtime/host/display_sdl.c
+index bbad038..dee165d 100644
+--- a/runtime/host/display_sdl.c
++++ b/runtime/host/display_sdl.c
+@@ -252,31 +252,37 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
+         { 3, 8, 24, 8 }, { 3, 0, 24, 8 }, { 3, 0, 16, 0 }, { 2, 8, 24, 8 }, { 2, 0, 16, 0 },
+     };
+     char err[256] = "";
+-    unsigned t;
+-    for (t = 0; t < sizeof tries / sizeof tries[0]; t++) {
+-        SDL_GL_ResetAttributes();
+-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, tries[t].major);
+-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+-        SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+-        SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+-        SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+-        SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, tries[t].alpha);
+-        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, tries[t].depth);
+-        SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, tries[t].stencil);
+-        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+-        if (samples > 0) {
+-            SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
+-            SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, samples);
++    unsigned t = 0;
++    for (int try_srgb = srgb ? 1 : 0; try_srgb >= 0 && !g_ctx; try_srgb--) {
++        for (t = 0; t < sizeof tries / sizeof tries[0]; t++) {
++            SDL_GL_ResetAttributes();
++            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
++            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, tries[t].major);
++            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
++            SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
++            SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
++            SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
++            SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, tries[t].alpha);
++            SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, tries[t].depth);
++            SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, tries[t].stencil);
++            SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
++            if (samples > 0) {
++                SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
++                SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, samples);
++            }
++            if (try_srgb) SDL_GL_SetAttribute(SDL_GL_FRAMEBUFFER_SRGB_CAPABLE, 1);
++            g_win = SDL_CreateWindow(title && *title ? title : "Unity", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, flags);
++            if (!g_win) { snprintf(err, sizeof err, "window: %s", SDL_GetError()); continue; }
++            g_ctx = SDL_GL_CreateContext(g_win);
++            if (g_ctx) break;
++            snprintf(err, sizeof err, "GLES %d.0 context: %s", tries[t].major, SDL_GetError());
++            SDL_DestroyWindow(g_win);
++            g_win = NULL;
++        }
++        if (!g_ctx && try_srgb) {
++            fprintf(stderr, "[display] SDL (%s) rejected sRGB window surface (%s); retrying linear window with sRGB offscreen FBO\n",
++                    driver ? driver : "?", err);
+         }
+-        if (srgb) SDL_GL_SetAttribute(SDL_GL_FRAMEBUFFER_SRGB_CAPABLE, 1);
+-        g_win = SDL_CreateWindow(title && *title ? title : "Unity", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, flags);
+-        if (!g_win) { snprintf(err, sizeof err, "window: %s", SDL_GetError()); continue; }
+-        g_ctx = SDL_GL_CreateContext(g_win);
+-        if (g_ctx) break;
+-        snprintf(err, sizeof err, "GLES %d.0 context: %s", tries[t].major, SDL_GetError());
+-        SDL_DestroyWindow(g_win);
+-        g_win = NULL;
+     }
+     if (!g_ctx) {
+         fprintf(stderr, "[display] SDL (%s) has no GLES window: %s\n", driver ? driver : "?", err);
+@@ -383,9 +389,11 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
+             pw = g_rw; ph = g_rh;
+         }
+     }
+-    if (!pw && tries[t].major >= 3 && glpresent_full()) {
+-        pw = dw; ph = dh;   // UA_PRESENT_THREAD=full: at the window's size, copied 1:1
++    int srgb_emulated = srgb && cs != EGL_GL_COLORSPACE_SRGB_KHR;
++    if (!pw && tries[t].major >= 3 && (glpresent_full() || srgb_emulated)) {
++        pw = dw; ph = dh;   // UA_PRESENT_THREAD=full or emulated sRGB FBO: at the window's size
+     }
++    int srgb_fbo_active = 0;
+     if (pw && tries[t].major >= 3 && glpresent_wanted()) {
+         const char *asp = getenv("UA_ASPECT");
+         // (KMSDRM, where it was measured; X11 and Wayland, where display_test.sh checks it: ROCKNIX's
+@@ -398,6 +406,12 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
+             const char *ex = E.QueryString(dpy, EGL_EXTENSIONS);
+             if (ex && strstr(ex, "EGL_KHR_surfaceless_context")) {
+                 g_pt = 1; g_dpy = dpy; g_cfg = cfg;
++                if (srgb_emulated) {
++                    glpresent_set_srgb_encode(1);
++                    srgb_fbo_active = 1;
++                    fprintf(stderr, "[display] UA_DISPLAY_SRGB=1 on linear %s surface: GL_SRGB8_ALPHA8 offscreen FBO + sRGB present shader\n",
++                            driver ? driver : "?");
++                }
+                 glpresent_start(pw, ph, dw, dh, &g_ptw);
+             } else fprintf(stderr, "[display] UA_PRESENT_THREAD: no EGL_KHR_surfaceless_context: off\n");
+         }
+@@ -411,6 +425,7 @@ int display_sdl_open(const char *title, egl_host_display *out, int *width, int *
+     out->swap = sdl_swap;
+     out->swap_interval = sdl_swap_interval;
+     if (g_rw) { out->width = g_rw; out->height = g_rh; }
++    if (srgb_fbo_active) out->srgb = 1;
+     *width = g_rw ? g_rw : dw;
+     *height = g_rw ? g_rh : dh;
+     *refresh = hz;
+diff --git a/runtime/host/glpresent.c b/runtime/host/glpresent.c
+index 8222c2f..6d84ec9 100644
+--- a/runtime/host/glpresent.c
++++ b/runtime/host/glpresent.c
+@@ -44,6 +44,7 @@ typedef unsigned char GLboolean; typedef void *GLsync; typedef uint64_t GLuint64
+ #define GL_TEXTURE_2D 0x0DE1
+ #define GL_TEXTURE_BINDING_2D 0x8069
+ #define GL_RGBA8 0x8058
++#define GL_SRGB8_ALPHA8 0x8C43
+ #define GL_DEPTH24_STENCIL8 0x88F0
+ #define GL_TEXTURE_MIN_FILTER 0x2801
+ #define GL_TEXTURE_MAG_FILTER 0x2800
+@@ -64,11 +65,18 @@ typedef unsigned char GLboolean; typedef void *GLsync; typedef uint64_t GLuint64
+ #define GL_COLOR_BUFFER_BIT 0x4000
+ #define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+ #define GL_TIMEOUT_IGNORED 0xFFFFFFFFFFFFFFFFull
++#define GL_VERTEX_SHADER 0x8B31
++#define GL_FRAGMENT_SHADER 0x8B30
++#define GL_COMPILE_STATUS 0x8B81
++#define GL_LINK_STATUS 0x8B82
++#define GL_TEXTURE0 0x84C0
++#define GL_TRIANGLE_STRIP 0x0005
+ 
+ static so_shim g_shims[16];
+ static int g_want;                              // UA_PRESENT_THREAD=1 (the wrappers are in)
+ static int g_wrapped;                           // the wrappers are in (UA_PRESENT_THREAD=1 or a turned panel)
+ static int g_sync;                              // glpresent_start_sync: no thread, one frame
++static int g_srgb_encode;                       // encode GL_SRGB8_ALPHA8 -> linear window FB0 via OETF shader
+ static int g_rw, g_rh, g_dw, g_dh;              // render and window sizes (glpresent_start)
+ static const glpresent_window *g_win;
+ 
+@@ -94,6 +102,16 @@ static struct {                                 // the driver's, on the present
+     GLsync (*FenceSync)(GLenum, GLbitfield);
+     void (*WaitSync)(GLsync, GLbitfield, GLuint64), (*DeleteSync)(GLsync), (*Flush)(void);
+     void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
++    GLuint (*CreateShader)(GLenum), (*CreateProgram)(void);
++    void (*ShaderSource)(GLuint, GLsizei, const char *const *, const GLint *);
++    void (*CompileShader)(GLuint), (*DeleteShader)(GLuint);
++    void (*GetShaderiv)(GLuint, GLenum, GLint *), (*GetProgramiv)(GLuint, GLenum, GLint *);
++    void (*AttachShader)(GLuint, GLuint), (*LinkProgram)(GLuint), (*UseProgram)(GLuint);
++    GLint (*GetUniformLocation)(GLuint, const char *);
++    void (*Uniform1i)(GLint, GLint);
++    void (*GenVertexArrays)(GLsizei, GLuint *), (*BindVertexArray)(GLuint);
++    void (*ActiveTexture)(GLenum), (*BindTexture)(GLenum, GLuint);
++    void (*Viewport)(GLint, GLint, GLsizei, GLsizei), (*DrawArrays)(GLenum, GLint, GLsizei);
+ } D;
+ static char g_shot[512];                        // a screenshot of the window asked for (glpresent_shot)
+ 
+@@ -182,9 +200,11 @@ static ring *ring_for(void *ctx)
+         r_RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, g_rw, g_rh);
+         r_GenFramebuffers(g_slots, r->fbo);
+         r->ok = 1;
++        GLenum color_fmt = (getenv("UA_DISPLAY_SRGB") && atoi(getenv("UA_DISPLAY_SRGB")) > 0)
++            ? GL_SRGB8_ALPHA8 : GL_RGBA8;
+         for (int i = 0; i < g_slots; i++) {
+             r_BindTexture(GL_TEXTURE_2D, r->tex[i]);
+-            r_TexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, g_rw, g_rh);
++            r_TexStorage2D(GL_TEXTURE_2D, 1, color_fmt, g_rw, g_rh);
+             r_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+             r_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+             r_BindFramebuffer(GL_FRAMEBUFFER, r->fbo[i]);
+@@ -243,6 +263,65 @@ void glpresent_shot(const char *path)
+     pthread_mutex_unlock(&g_lock);
+ }
+ 
++static GLuint srgb_compile(GLenum type, const char *src)
++{
++    GLuint sh = D.CreateShader(type);
++    GLint ok = 0;
++    D.ShaderSource(sh, 1, &src, NULL);
++    D.CompileShader(sh);
++    D.GetShaderiv(sh, GL_COMPILE_STATUS, &ok);
++    if (!ok) { D.DeleteShader(sh); return 0; }
++    return sh;
++}
++
++static int srgb_prog_setup(GLuint *prog_out, GLuint *vao_out)
++{
++    if (!D.CreateShader || !D.ShaderSource || !D.CompileShader || !D.DeleteShader || !D.GetShaderiv ||
++        !D.GetProgramiv || !D.CreateProgram || !D.AttachShader || !D.LinkProgram || !D.UseProgram ||
++        !D.GetUniformLocation || !D.Uniform1i || !D.GenVertexArrays || !D.BindVertexArray ||
++        !D.ActiveTexture || !D.BindTexture || !D.Viewport || !D.DrawArrays) return 0;
++    static const char vs[] =
++        "#version 300 es\n"
++        "out highp vec2 uv;\n"
++        "void main() {\n"
++        "    highp vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
++        "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
++        "    uv = p;\n"
++        "}\n";
++    static const char fs[] =
++        "#version 300 es\n"
++        "precision highp float;\n"
++        "uniform sampler2D t;\n"
++        "in highp vec2 uv;\n"
++        "out vec4 c;\n"
++        "void main() {\n"
++        "    vec4 s = texture(t, uv);\n"
++        "    vec3 lo = s.rgb * 12.92;\n"
++        "    vec3 hi = 1.055 * pow(max(s.rgb, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;\n"
++        "    vec3 rgb = mix(lo, hi, step(vec3(0.0031308), s.rgb));\n"
++        "    c = vec4(rgb, s.a);\n"
++        "}\n";
++    GLuint v = srgb_compile(GL_VERTEX_SHADER, vs);
++    GLuint f = v ? srgb_compile(GL_FRAGMENT_SHADER, fs) : 0;
++    if (!f) { if (v) D.DeleteShader(v); return 0; }
++    GLuint prog = D.CreateProgram();
++    GLint ok = 0;
++    D.AttachShader(prog, v);
++    D.AttachShader(prog, f);
++    D.LinkProgram(prog);
++    D.DeleteShader(v);
++    D.DeleteShader(f);
++    D.GetProgramiv(prog, GL_LINK_STATUS, &ok);
++    if (!ok) return 0;
++    D.UseProgram(prog);
++    D.Uniform1i(D.GetUniformLocation(prog, "t"), 0);
++    GLuint vao = 0;
++    D.GenVertexArrays(1, &vao);
++    *prog_out = prog;
++    *vao_out = vao;
++    return 1;
++}
++
+ static void *present_main(void *arg)
+ {
+     (void)arg;
+@@ -257,6 +336,12 @@ static void *present_main(void *arg)
+         D.BindFramebuffer(GL_READ_FRAMEBUFFER, fbo[i]);
+         D.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_shown->tex[i], 0);
+     }
++    GLuint srgb_prog = 0, srgb_vao = 0;
++    int use_srgb_quad = 0;
++    if (g_srgb_encode) {
++        use_srgb_quad = srgb_prog_setup(&srgb_prog, &srgb_vao);
++        fprintf(stderr, "[present] sRGB->linear window shader: %s\n", use_srgb_quad ? "on (exact OETF)" : "FAILED (fallback blit)");
++    }
+     D.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+     static const GLenum all[3] = { GL_COLOR, GL_DEPTH, GL_STENCIL };
+     for (;;) {
+@@ -272,9 +357,18 @@ static void *present_main(void *arg)
+         if (f) { D.WaitSync(f, 0, GL_TIMEOUT_IGNORED); D.DeleteSync(f); }
+         D.BindFramebuffer(GL_READ_FRAMEBUFFER, fbo[s]);
+         D.InvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 3, all);    // (the whole window is drawn: nothing of it loaded)
+-        // (the same size: a plain copy, every pixel as Unity drew it)
+-        D.BlitFramebuffer(0, 0, g_rw, g_rh, 0, 0, g_dw, g_dh, GL_COLOR_BUFFER_BIT,
+-                          g_rw == g_dw && g_rh == g_dh ? GL_NEAREST : GL_LINEAR);
++        if (use_srgb_quad) {
++            D.Viewport(0, 0, g_dw, g_dh);
++            D.UseProgram(srgb_prog);
++            D.BindVertexArray(srgb_vao);
++            D.ActiveTexture(GL_TEXTURE0);
++            D.BindTexture(GL_TEXTURE_2D, g_shown->tex[s]);
++            D.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        } else {
++            // (the same size: a plain copy, every pixel as Unity drew it)
++            D.BlitFramebuffer(0, 0, g_rw, g_rh, 0, 0, g_dw, g_dh, GL_COLOR_BUFFER_BIT,
++                              g_rw == g_dw && g_rh == g_dh ? GL_NEAREST : GL_LINEAR);
++        }
+         if (g_shot[0] && D.ReadPixels) window_shot(fbo[s]);
+         GLsync rd = D.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+         D.Flush();
+@@ -301,6 +395,8 @@ void glpresent_start(int rw, int rh, int dw, int dh, const glpresent_window *w)
+     else fprintf(stderr, "[present] UA_PRESENT_THREAD: Unity's %dx%d frames shown by a present thread, scaled to %dx%d\n", rw, rh, dw, dh);
+ }
+ 
++void glpresent_set_srgb_encode(int on) { g_srgb_encode = on; }
++
+ int glpresent_active(void) { return g_win != NULL; }
+ 
+ int glpresent_start_sync(int rw, int rh)
+@@ -382,10 +478,11 @@ const so_shim *glpresent_table(void *(*next)(const char *name), int sync)
+ {
+     memset(g_shims, 0, sizeof g_shims);
+     const char *e = getenv("UA_PRESENT_THREAD");
+-    int thread = e && (!strcmp(e, "1") || !strcmp(e, "full"));
++    const char *se = getenv("UA_DISPLAY_SRGB");
++    int thread = (e && (!strcmp(e, "1") || !strcmp(e, "full"))) || (se && atoi(se) > 0);
+     if (thread && !display_sdl_possible()) {
+         // only the SDL path starts a present thread: elsewhere (the fbdev path) the wrappers would pass every call through
+-        fprintf(stderr, "[present] UA_PRESENT_THREAD=%s: not on the SDL display path here: no present thread, no wrappers\n", e);
++        fprintf(stderr, "[present] UA_PRESENT_THREAD=%s: not on the SDL display path here: no present thread, no wrappers\n", e ? e : "srgb");
+         thread = 0;
+     }
+     if (!thread && !sync) return g_shims;
+@@ -398,6 +495,9 @@ const so_shim *glpresent_table(void *(*next)(const char *name), int sync)
+ #define L(f) *(void **)&D.f = gl_driver("gl" #f)
+     L(BindFramebuffer); L(GenFramebuffers); L(FramebufferTexture2D); L(BlitFramebuffer); L(InvalidateFramebuffer);
+     L(FenceSync); L(WaitSync); L(DeleteSync); L(Flush); L(ReadPixels);
++    L(CreateShader); L(ShaderSource); L(CompileShader); L(DeleteShader); L(GetShaderiv); L(GetProgramiv);
++    L(CreateProgram); L(AttachShader); L(LinkProgram); L(UseProgram); L(GetUniformLocation); L(Uniform1i);
++    L(GenVertexArrays); L(BindVertexArray); L(ActiveTexture); L(BindTexture); L(Viewport); L(DrawArrays);
+ #undef L
+     if (!r_BindFramebuffer || !r_GetIntegerv || !r_GetFramebufferAttachmentParameteriv || !r_InvalidateFramebuffer || !r_DrawBuffers ||
+         !r_ReadBuffer || !r_GenTextures || !r_BindTexture || !r_TexStorage2D || !r_TexParameteri || !r_GenRenderbuffers ||
+diff --git a/runtime/host/glpresent.h b/runtime/host/glpresent.h
+index ae6cf01..d136c77 100644
+--- a/runtime/host/glpresent.h
++++ b/runtime/host/glpresent.h
+@@ -17,6 +17,7 @@ typedef struct glpresent_window {
+     void *user;
+ } glpresent_window;
+ void glpresent_start(int rw, int rh, int dw, int dh, const glpresent_window *w);   // on from here
++void glpresent_set_srgb_encode(int on);         // encode linear->sRGB shader pass onto a linear window surface
+ int glpresent_active(void);
+ // No thread (fbdev.c's UA_ROTATE): Unity's framebuffer 0 is one rw x rh frame of the host's on the thread
+ // whose context is made current with the window (glpresent_made_current); display.c draws it onto the

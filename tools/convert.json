@@ -1,0 +1,11 @@
+{
+  "shaders": {"from": ["d3d11"]},
+  "textures": {
+    "scale": 1.0,
+    "block": [6, 6],
+    "quality": "fast",
+    "sharp_names": "SDF|tmpro|Font|Gradient|Cursor|alagard|bayer|pallet|Palette",
+    "scale_sharp": 1.0,
+    "sharp_block": [4, 4]
+  }
+}

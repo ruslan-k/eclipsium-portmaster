@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./Eclipsium.sh</path>
+    <name>Eclipsium</name>
+    <desc>A surreal first-person psychological horror adventure by Housefire Games. Native ARM64 PortMaster port (2 GB+ RAM required).</desc>
+    <releasedate>20250919T000000</releasedate>
+    <developer>Housefire Games</developer>
+    <publisher>CRITICAL REFLEX</publisher>
+    <genre>Adventure</genre>
+    <image>./eclipsium/screenshot.jpg</image>
+  </game>
+</gameList>

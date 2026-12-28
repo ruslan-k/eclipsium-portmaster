@@ -1,0 +1,1100 @@
+diff --git a/runtime/host/fmodstub.c b/runtime/host/fmodstub.c
+index c97008c..7550247 100644
+--- a/runtime/host/fmodstub.c
++++ b/runtime/host/fmodstub.c
+@@ -163,8 +163,9 @@ static int r_ok(void) { return OK; }
+ 
+ // --- core
+ static int Memory_GetStats(int *cur, int *max, int blocking) { (void)blocking; if (cur) *cur = 0; if (max) *max = 0; return OK; }
++static uint32_t g_header_ver;
+ static int System_Create(uintptr_t *sys) { if (sys) *sys = CORE; return OK; }
+-static int System_GetVersion(uintptr_t s, uint32_t *v) { (void)s; if (v) *v = 0x00011013; return OK; }   // 1.10.13, the integration's
++static int System_GetVersion(uintptr_t s, uint32_t *v) { (void)s; if (v) *v = g_header_ver ? g_header_ver : 0x00011013; return OK; }   // matches caller's header version (1.10 or 2.02)
+ static int System_GetMasterChannelGroup(uintptr_t s, uintptr_t *cg) { (void)s; if (cg) *cg = MASTER_CG; return OK; }
+ static int System_GetSoftwareFormat(uintptr_t s, int *rate, int *mode, int *raw) { (void)s; if (rate) *rate = 48000; if (mode) *mode = 3; if (raw) *raw = 2; return OK; }
+ static int System_GetDSPBufferSize(uintptr_t s, uint32_t *len, int *n) { (void)s; if (len) *len = 1024; if (n) *n = 4; return OK; }
+@@ -179,7 +180,7 @@ static int System_MixerResume(uintptr_t s) { (void)s; if (g_player) fmp_pause_al
+ static int ChannelGroup_GetVolume(uintptr_t cg, float *v) { if (v) *v = cg == MASTER_CG ? g_master_vol : 1.0f; return OK; }
+ 
+ // --- Studio: system
+-static int Studio_System_Create(uintptr_t *sys, uint32_t header) { TRACE("Studio_System_Create(%#x)", header); if (sys) *sys = SYS; return OK; }
++static int Studio_System_Create(uintptr_t *sys, uint32_t header) { TRACE("Studio_System_Create(%#x)", header); if (header) g_header_ver = header; if (sys) *sys = SYS; return OK; }
+ static int Studio_System_IsValid(uintptr_t s) { return s == SYS; }
+ // the audio output (runtime/android/opensles.c); weak: the unit tests link no shims
+ extern void android_sles_set_mix(void (*fn)(float *, int, int, int), int rate) __attribute__((weak));
+@@ -289,7 +290,20 @@ static int bus_get(bus_t *arr, int n, int type, const char *path, uintptr_t *out
+         if (i > 0) {
+             snprintf(arr[i].path, sizeof arr[i].path, "%s", path ? path : "");
+             arr[i].vol = 1.0f; arr[i].paused = arr[i].mute = 0;
+-            arr[i].pbus = g_player && type == T_BUS && path ? fmp_bus(path) : -1;
++            int pb = -1;
++            if (g_player && path) {
++                if (type == T_BUS) pb = fmp_bus(path);
++                else if (type == T_VCA && !strncasecmp(path, "vca:/", 5)) {
++                    const char *sub = path + 5;
++                    if (!strcasecmp(sub, "Master") || !*sub) pb = fmp_bus("bus:/");
++                    else {
++                        char bp[200];
++                        snprintf(bp, sizeof bp, "bus:/%s", sub);
++                        pb = fmp_bus(bp);
++                    }
++                }
++            }
++            arr[i].pbus = pb;
+         }
+     }
+     uintptr_t h = i > 0 ? mk(type, i, arr[i].h.gen) : 0;
+@@ -397,6 +411,111 @@ static int fill_desc(int ev, int i, param_desc *out)
+ }
+ static int Studio_EventDescription_GetParameterByIndex(uintptr_t d, int i, param_desc *out) { int ev = DESC_EV(d); return ev >= 0 ? fill_desc(ev, i, out) : ERR_INVALID_PARAM; }
+ static int Studio_EventDescription_GetParameter(uintptr_t d, const char *name, param_desc *out) { int ev = DESC_EV(d); return ev >= 0 ? fill_desc(ev, fmp_event_param_index(ev, name), out) : ERR_EVENT_NOTFOUND; }
++
++// --- FMOD 2.02 PARAMETER_ID & PARAMETER_DESCRIPTION
++typedef struct { uint32_t data1, data2; } param_id_v2;
++typedef struct {
++    const char *name;
++    param_id_v2 id;
++    float min, max, def;
++    int type;
++    uint32_t flags;
++    uint8_t guid[16];
++} param_desc_v2;
++
++typedef struct { param_id_v2 id; char name[96]; } pid_entry_t;
++static pid_entry_t g_pid_map[256];
++static int g_npid_map;
++
++static param_id_v2 pid_for_name(const char *name)
++{
++    uint32_t h1 = 2166136261u, h2 = 0x9e3779b9u;
++    for (const char *p = name ? name : ""; *p; p++) {
++        uint8_t c = (uint8_t)tolower((unsigned char)*p);
++        h1 = (h1 ^ c) * 16777619u;
++        h2 = (h2 ^ c) * 2654435761u + 1u;
++    }
++    param_id_v2 id = { h1 ? h1 : 1u, h2 ? h2 : 1u };
++    pthread_mutex_lock(&M);
++    int found = 0;
++    for (int i = 0; i < g_npid_map; i++) {
++        if (g_pid_map[i].id.data1 == id.data1 && g_pid_map[i].id.data2 == id.data2) { found = 1; break; }
++    }
++    if (!found && g_npid_map < (int)(sizeof g_pid_map / sizeof g_pid_map[0])) {
++        g_pid_map[g_npid_map].id = id;
++        snprintf(g_pid_map[g_npid_map].name, sizeof g_pid_map[0].name, "%s", name ? name : "");
++        g_npid_map++;
++    }
++    pthread_mutex_unlock(&M);
++    return id;
++}
++
++static const char *name_for_pid(param_id_v2 id)
++{
++    for (int i = 0; i < g_npid_map; i++) {
++        if (g_pid_map[i].id.data1 == id.data1 && g_pid_map[i].id.data2 == id.data2) return g_pid_map[i].name;
++    }
++    return NULL;
++}
++
++static int fill_desc_v2(int ev, int i, param_desc_v2 *out)
++{
++    float mn, mx, df;
++    const char *n = fmp_event_param(ev, i, &mn, &mx, &df);
++    if (!n) return ERR_INVALID_PARAM;
++    uint32_t flags = 0;
++    uint8_t guid[16] = { 0 };
++    fmp_event_param_meta(ev, i, &flags, guid);
++    if (out) {
++        memset(out, 0, sizeof *out);
++        out->name = n;
++        out->id = pid_for_name(n);
++        out->min = mn;
++        out->max = mx;
++        out->def = df;
++        out->type = 0;
++        out->flags = flags;
++        memcpy(out->guid, guid, 16);
++    }
++    return OK;
++}
++
++static int Studio_EventDescription_GetParameterDescriptionCount(uintptr_t d, int *n) { return Studio_EventDescription_GetParameterCount(d, n); }
++static int Studio_EventDescription_GetParameterDescriptionByIndex(uintptr_t d, int i, param_desc_v2 *out) { int ev = DESC_EV(d); return ev >= 0 ? fill_desc_v2(ev, i, out) : ERR_INVALID_PARAM; }
++static int Studio_EventDescription_GetParameterDescriptionByName(uintptr_t d, const char *name, param_desc_v2 *out)
++{
++    int ev = DESC_EV(d);
++    if (ev < 0 || !name) return ERR_EVENT_NOTFOUND;
++    int i = fmp_event_param_index(ev, name);
++    return i >= 0 ? fill_desc_v2(ev, i, out) : ERR_EVENT_NOTFOUND;
++}
++static int Studio_EventDescription_GetParameterDescriptionByID(uintptr_t d, param_id_v2 id, param_desc_v2 *out)
++{
++    const char *n = name_for_pid(id);
++    return n ? Studio_EventDescription_GetParameterDescriptionByName(d, n, out) : ERR_EVENT_NOTFOUND;
++}
++static int Studio_EventDescription_GetParameterLabelByIndex(uintptr_t d, int i, int labelidx, char *buf, int size, int *ret)
++{
++    int ev = DESC_EV(d);
++    const char *lbl = ev >= 0 ? fmp_event_param_label(ev, i, labelidx) : NULL;
++    if (!lbl) return ERR_INVALID_PARAM;
++    put_str(buf, size, ret, lbl);
++    return str_result(size, lbl);
++}
++static int Studio_EventDescription_GetParameterLabelByName(uintptr_t d, const char *name, int labelidx, char *buf, int size, int *ret)
++{
++    int ev = DESC_EV(d);
++    int i = ev >= 0 && name ? fmp_event_param_index(ev, name) : -1;
++    return i >= 0 ? Studio_EventDescription_GetParameterLabelByIndex(d, i, labelidx, buf, size, ret) : ERR_EVENT_NOTFOUND;
++}
++static int Studio_EventDescription_GetParameterLabelByID(uintptr_t d, param_id_v2 id, int labelidx, char *buf, int size, int *ret)
++{
++    const char *n = name_for_pid(id);
++    return n ? Studio_EventDescription_GetParameterLabelByName(d, n, labelidx, buf, size, ret) : ERR_EVENT_NOTFOUND;
++}
++static int Studio_EventDescription_GetMinMaxDistance(uintptr_t d, float *mn, float *mx) { (void)d; if (mn) *mn = 1.0f; if (mx) *mx = 20.0f; return OK; }
++static int Studio_EventDescription_IsDopplerEnabled(uintptr_t d, int *b) { (void)d; if (b) *b = 0; return OK; }
++static int Studio_EventDescription_HasSustainPoint(uintptr_t d, int *b) { (void)d; if (b) *b = 0; return OK; }
+ static int Studio_EventDescription_GetInstanceCount(uintptr_t d, int *n)
+ {
+     int i = SLOT(d, T_DESC, g_desc), c = 0;
+@@ -445,6 +564,7 @@ static void inst_free_params(int i)
+ }
+ static void inst_free(int i) { inst_free_params(i); g_inst[i].h.used = 0; }
+ static int Studio_EventInstance_IsValid(uintptr_t e) { return INST(e) > 0; }
++static int Studio_EventInstance_GetSystem(uintptr_t e, uintptr_t *sys) { (void)e; if (sys) *sys = SYS; return OK; }
+ static int Studio_EventInstance_GetDescription(uintptr_t e, uintptr_t *d) { int i = INST(e); if (i <= 0) return ERR_INVALID_HANDLE; if (d) *d = H(T_DESC, g_desc, g_inst[i].desc); return OK; }
+ static int Studio_EventInstance_Start(uintptr_t e)
+ {
+@@ -559,6 +679,147 @@ static int Studio_EventInstance_GetParameterValue(uintptr_t e, const char *name,
+     if (fv) *fv = x;
+     return k > 0 ? OK : ERR_INVALID_HANDLE;
+ }
++static int Studio_EventInstance_SetParameterByName(uintptr_t e, const char *name, float v, int ignoreseek)
++{
++    pthread_mutex_lock(&M);
++    int i = INST(e), k = i > 0 && name ? param_for(i, name, -1) : -1;
++    if (k > 0) {
++        g_param[k].value = v;
++        if (g_param[k].index >= 0 && g_inst[i].pid) {
++            fmp_set_param_ex(g_inst[i].pid, g_param[k].index, v, ignoreseek);
++            g_param[k].value = fmp_get_param(g_inst[i].pid, g_param[k].index);
++        }
++    }
++    pthread_mutex_unlock(&M);
++    return k > 0 ? OK : (i > 0 ? ERR_EVENT_NOTFOUND : ERR_INVALID_HANDLE);
++}
++static int Studio_EventInstance_SetParameterByNameWithLabel(uintptr_t e, const char *name, const char *label, int ignoreseek)
++{
++    int i = INST(e);
++    if (i <= 0) return ERR_INVALID_HANDLE;
++    int ev = g_desc[g_inst[i].desc].ev;
++    int pi = ev >= 0 && name ? fmp_event_param_index(ev, name) : -1;
++    int li = pi >= 0 && label ? fmp_event_param_label_index(ev, pi, label) : -1;
++    if (li < 0) return ERR_INVALID_PARAM;
++    return Studio_EventInstance_SetParameterByName(e, name, (float)li, ignoreseek);
++}
++static int Studio_EventInstance_GetParameterByName(uintptr_t e, const char *name, float *v, float *fv)
++{
++    return Studio_EventInstance_GetParameterValue(e, name, v, fv);
++}
++static int Studio_EventInstance_SetParameterByID(uintptr_t e, param_id_v2 id, float v, int ignoreseek)
++{
++    const char *n = name_for_pid(id);
++    return n ? Studio_EventInstance_SetParameterByName(e, n, v, ignoreseek) : OK;
++}
++static int Studio_EventInstance_SetParameterByIDWithLabel(uintptr_t e, param_id_v2 id, const char *label, int ignoreseek)
++{
++    const char *n = name_for_pid(id);
++    return n ? Studio_EventInstance_SetParameterByNameWithLabel(e, n, label, ignoreseek) : OK;
++}
++static int Studio_EventInstance_GetParameterByID(uintptr_t e, param_id_v2 id, float *v, float *fv)
++{
++    const char *n = name_for_pid(id);
++    return n ? Studio_EventInstance_GetParameterValue(e, n, v, fv) : OK;
++}
++static int Studio_EventInstance_SetParametersByIDs(uintptr_t e, const param_id_v2 *ids, const float *vals, int count, int ignoreseek)
++{
++    if (!ids || !vals || count <= 0) return OK;
++    for (int c = 0; c < count; c++) Studio_EventInstance_SetParameterByID(e, ids[c], vals[c], ignoreseek);
++    return OK;
++}
++static int Studio_EventInstance_GetMinMaxDistance(uintptr_t e, float *mn, float *mx) { (void)e; if (mn) *mn = 1.0f; if (mx) *mx = 20.0f; return OK; }
++static int Studio_EventInstance_KeyOff(uintptr_t e) { (void)e; return OK; }
++
++// --- FMOD 2.02 Studio System Global Parameters
++static int Studio_System_SetParameterByName(uintptr_t s, const char *name, float v, int ignoreseek)
++{
++    (void)s;
++    if (!name || !*name) return ERR_INVALID_PARAM;
++    pid_for_name(name);
++    if (g_player) fmp_set_global_param(name, v, ignoreseek);
++    return OK;
++}
++static int Studio_System_SetParameterByNameWithLabel(uintptr_t s, const char *name, const char *label, int ignoreseek)
++{
++    (void)s;
++    int ev = -1, pi = -1;
++    if (!name || !label) return ERR_INVALID_PARAM;
++    if (g_player && fmp_find_global_param(name, NULL, NULL, NULL, NULL, NULL, &ev, &pi)) {
++        int li = fmp_event_param_label_index(ev, pi, label);
++        if (li >= 0) return Studio_System_SetParameterByName(s, name, (float)li, ignoreseek);
++    }
++    return OK;
++}
++static int Studio_System_GetParameterByName(uintptr_t s, const char *name, float *v, float *fv)
++{
++    (void)s;
++    int found = 0;
++    float x = g_player && name ? fmp_get_global_param(name, &found) : 0;
++    if (v) *v = x;
++    if (fv) *fv = x;
++    return OK;
++}
++static int Studio_System_SetParameterByID(uintptr_t s, param_id_v2 id, float v, int ignoreseek)
++{
++    const char *n = name_for_pid(id);
++    return n ? Studio_System_SetParameterByName(s, n, v, ignoreseek) : OK;
++}
++static int Studio_System_SetParameterByIDWithLabel(uintptr_t s, param_id_v2 id, const char *label, int ignoreseek)
++{
++    const char *n = name_for_pid(id);
++    return n ? Studio_System_SetParameterByNameWithLabel(s, n, label, ignoreseek) : OK;
++}
++static int Studio_System_GetParameterByID(uintptr_t s, param_id_v2 id, float *v, float *fv)
++{
++    const char *n = name_for_pid(id);
++    return n ? Studio_System_GetParameterByName(s, n, v, fv) : OK;
++}
++static int Studio_System_SetParametersByIDs(uintptr_t s, const param_id_v2 *ids, const float *vals, int count, int ignoreseek)
++{
++    if (!ids || !vals || count <= 0) return OK;
++    for (int c = 0; c < count; c++) Studio_System_SetParameterByID(s, ids[c], vals[c], ignoreseek);
++    return OK;
++}
++static int Studio_System_GetParameterDescriptionByName(uintptr_t s, const char *name, param_desc_v2 *out)
++{
++    (void)s;
++    if (!name || !*name) return ERR_EVENT_NOTFOUND;
++    float mn = 0, mx = 1, df = 0;
++    uint32_t flags = 0;
++    uint8_t guid[16] = { 0 };
++    int ev = -1, pi = -1;
++    if (g_player && fmp_find_global_param(name, &mn, &mx, &df, &flags, guid, &ev, &pi)) {
++        return fill_desc_v2(ev, pi, out);
++    }
++    if (out) {
++        memset(out, 0, sizeof *out);
++        out->id = pid_for_name(name);
++        out->name = name_for_pid(out->id);
++        out->max = 1.0f;
++    }
++    return OK;
++}
++static int Studio_System_GetParameterDescriptionByID(uintptr_t s, param_id_v2 id, param_desc_v2 *out)
++{
++    const char *n = name_for_pid(id);
++    return n ? Studio_System_GetParameterDescriptionByName(s, n, out) : ERR_EVENT_NOTFOUND;
++}
++static int Studio_System_GetParameterLabelByName(uintptr_t s, const char *name, int labelidx, char *buf, int size, int *ret)
++{
++    (void)s;
++    int ev = -1, pi = -1;
++    if (g_player && name && fmp_find_global_param(name, NULL, NULL, NULL, NULL, NULL, &ev, &pi)) {
++        const char *lbl = fmp_event_param_label(ev, pi, labelidx);
++        if (lbl) { put_str(buf, size, ret, lbl); return str_result(size, lbl); }
++    }
++    return ERR_INVALID_PARAM;
++}
++static int Studio_System_GetParameterLabelByID(uintptr_t s, param_id_v2 id, int labelidx, char *buf, int size, int *ret)
++{
++    const char *n = name_for_pid(id);
++    return n ? Studio_System_GetParameterLabelByName(s, n, labelidx, buf, size, ret) : ERR_EVENT_NOTFOUND;
++}
+ #define PARAM(h) SLOT(h, T_PARAM, g_param)
+ static int Studio_ParameterInstance_IsValid(uintptr_t p) { int k = PARAM(p); return k > 0 && g_inst[g_param[k].inst].h.used && g_inst[g_param[k].inst].h.gen == g_param[k].inst_gen; }
+ static int Studio_ParameterInstance_SetValue(uintptr_t p, float v) { pthread_mutex_lock(&M); int k = PARAM(p); if (k > 0) param_set(k, v); pthread_mutex_unlock(&M); return k > 0 ? OK : ERR_INVALID_HANDLE; }
+@@ -726,6 +987,20 @@ const so_shim *fmodstub_table(void)
+         F("FMOD_Studio_System_IsValid", Studio_System_IsValid),
+         F("FMOD_Studio_System_Initialize", Studio_System_Initialize),
+         F("FMOD_Studio_System_GetLowLevelSystem", Studio_System_GetLowLevelSystem),
++        F("FMOD_Studio_System_GetCoreSystem", Studio_System_GetLowLevelSystem),
++        F("FMOD_Studio_System_SetParameterByName", Studio_System_SetParameterByName),
++        F("FMOD_Studio_System_SetParameterByNameWithLabel", Studio_System_SetParameterByNameWithLabel),
++        F("FMOD_Studio_System_GetParameterByName", Studio_System_GetParameterByName),
++        F("FMOD_Studio_System_SetParameterByID", Studio_System_SetParameterByID),
++        F("FMOD_Studio_System_SetParameterByIDWithLabel", Studio_System_SetParameterByIDWithLabel),
++        F("FMOD_Studio_System_GetParameterByID", Studio_System_GetParameterByID),
++        F("FMOD_Studio_System_SetParametersByIDs", Studio_System_SetParametersByIDs),
++        F("FMOD_Studio_System_GetParameterDescriptionByName", Studio_System_GetParameterDescriptionByName),
++        F("FMOD_Studio_System_GetParameterDescriptionByID", Studio_System_GetParameterDescriptionByID),
++        F("FMOD_Studio_System_GetParameterDescriptionCount", zero_count),
++        F("FMOD_Studio_System_GetParameterDescriptionList", zero_list),
++        F("FMOD_Studio_System_GetParameterLabelByName", Studio_System_GetParameterLabelByName),
++        F("FMOD_Studio_System_GetParameterLabelByID", Studio_System_GetParameterLabelByID),
+         F("FMOD_Studio_System_SetUserData", Studio_System_SetUserData),
+         F("FMOD_Studio_System_GetUserData", Studio_System_GetUserData),
+         F("FMOD_Studio_System_LoadBankFile", Studio_System_LoadBankFile),
+@@ -763,10 +1038,21 @@ const so_shim *fmodstub_table(void)
+         F("FMOD_Studio_EventDescription_GetParameterCount", Studio_EventDescription_GetParameterCount),
+         F("FMOD_Studio_EventDescription_GetParameterByIndex", Studio_EventDescription_GetParameterByIndex),
+         F("FMOD_Studio_EventDescription_GetParameter", Studio_EventDescription_GetParameter),
++        F("FMOD_Studio_EventDescription_GetParameterDescriptionCount", Studio_EventDescription_GetParameterDescriptionCount),
++        F("FMOD_Studio_EventDescription_GetParameterDescriptionByIndex", Studio_EventDescription_GetParameterDescriptionByIndex),
++        F("FMOD_Studio_EventDescription_GetParameterDescriptionByName", Studio_EventDescription_GetParameterDescriptionByName),
++        F("FMOD_Studio_EventDescription_GetParameterDescriptionByID", Studio_EventDescription_GetParameterDescriptionByID),
++        F("FMOD_Studio_EventDescription_GetParameterLabelByIndex", Studio_EventDescription_GetParameterLabelByIndex),
++        F("FMOD_Studio_EventDescription_GetParameterLabelByName", Studio_EventDescription_GetParameterLabelByName),
++        F("FMOD_Studio_EventDescription_GetParameterLabelByID", Studio_EventDescription_GetParameterLabelByID),
++        F("FMOD_Studio_EventDescription_GetMinMaxDistance", Studio_EventDescription_GetMinMaxDistance),
++        F("FMOD_Studio_EventDescription_IsDopplerEnabled", Studio_EventDescription_IsDopplerEnabled),
++        F("FMOD_Studio_EventDescription_HasSustainPoint", Studio_EventDescription_HasSustainPoint),
+         F("FMOD_Studio_EventDescription_IsSnapshot", Studio_EventDescription_IsSnapshot),
+         F("FMOD_Studio_EventDescription_GetUserPropertyCount", zero_count),
+         F("FMOD_Studio_EventDescription_CreateInstance", Studio_EventDescription_CreateInstance),
+         F("FMOD_Studio_EventInstance_IsValid", Studio_EventInstance_IsValid),
++        F("FMOD_Studio_EventInstance_GetSystem", Studio_EventInstance_GetSystem),
+         F("FMOD_Studio_EventInstance_GetDescription", Studio_EventInstance_GetDescription),
+         F("FMOD_Studio_EventInstance_Start", Studio_EventInstance_Start),
+         F("FMOD_Studio_EventInstance_Stop", Studio_EventInstance_Stop),
+@@ -798,6 +1084,15 @@ const so_shim *fmodstub_table(void)
+         F("FMOD5_System_MixerResume", System_MixerResume),
+         F("FMOD_Studio_EventInstance_SetParameterValue", Studio_EventInstance_SetParameterValue),
+         F("FMOD_Studio_EventInstance_GetParameterValue", Studio_EventInstance_GetParameterValue),
++        F("FMOD_Studio_EventInstance_SetParameterByName", Studio_EventInstance_SetParameterByName),
++        F("FMOD_Studio_EventInstance_SetParameterByNameWithLabel", Studio_EventInstance_SetParameterByNameWithLabel),
++        F("FMOD_Studio_EventInstance_GetParameterByName", Studio_EventInstance_GetParameterByName),
++        F("FMOD_Studio_EventInstance_SetParameterByID", Studio_EventInstance_SetParameterByID),
++        F("FMOD_Studio_EventInstance_SetParameterByIDWithLabel", Studio_EventInstance_SetParameterByIDWithLabel),
++        F("FMOD_Studio_EventInstance_GetParameterByID", Studio_EventInstance_GetParameterByID),
++        F("FMOD_Studio_EventInstance_SetParametersByIDs", Studio_EventInstance_SetParametersByIDs),
++        F("FMOD_Studio_EventInstance_GetMinMaxDistance", Studio_EventInstance_GetMinMaxDistance),
++        F("FMOD_Studio_EventInstance_KeyOff", Studio_EventInstance_KeyOff),
+         F("FMOD_Studio_ParameterInstance_IsValid", Studio_ParameterInstance_IsValid),
+         F("FMOD_Studio_ParameterInstance_SetValue", Studio_ParameterInstance_SetValue),
+         F("FMOD_Studio_ParameterInstance_GetValue", Studio_ParameterInstance_GetValue),
+diff --git a/runtime/host/fmodstub_names.h b/runtime/host/fmodstub_names.h
+index 5729b81..12c0977 100644
+--- a/runtime/host/fmodstub_names.h
++++ b/runtime/host/fmodstub_names.h
+@@ -549,4 +549,48 @@
+     "FMOD_Studio_VCA_GetVolume", \
+     "FMOD_Studio_VCA_IsValid", \
+     "FMOD_Studio_VCA_SetVolume", \
++    "FMOD5_System_GetDSPInfoByType", \
++    "FMOD5_Thread_SetAttributes", \
++    "FMOD_Studio_Bus_GetCPUUsage", \
++    "FMOD_Studio_Bus_GetMemoryUsage", \
++    "FMOD_Studio_Bus_GetPortIndex", \
++    "FMOD_Studio_Bus_SetPortIndex", \
++    "FMOD_Studio_EventDescription_GetMinMaxDistance", \
++    "FMOD_Studio_EventDescription_GetParameterDescriptionByID", \
++    "FMOD_Studio_EventDescription_GetParameterDescriptionByIndex", \
++    "FMOD_Studio_EventDescription_GetParameterDescriptionByName", \
++    "FMOD_Studio_EventDescription_GetParameterDescriptionCount", \
++    "FMOD_Studio_EventDescription_GetParameterLabelByID", \
++    "FMOD_Studio_EventDescription_GetParameterLabelByIndex", \
++    "FMOD_Studio_EventDescription_GetParameterLabelByName", \
++    "FMOD_Studio_EventDescription_HasSustainPoint", \
++    "FMOD_Studio_EventDescription_IsDopplerEnabled", \
++    "FMOD_Studio_EventInstance_GetCPUUsage", \
++    "FMOD_Studio_EventInstance_GetMemoryUsage", \
++    "FMOD_Studio_EventInstance_GetMinMaxDistance", \
++    "FMOD_Studio_EventInstance_GetParameterByID", \
++    "FMOD_Studio_EventInstance_GetParameterByName", \
++    "FMOD_Studio_EventInstance_KeyOff", \
++    "FMOD_Studio_EventInstance_SetParameterByID", \
++    "FMOD_Studio_EventInstance_SetParameterByIDWithLabel", \
++    "FMOD_Studio_EventInstance_SetParameterByName", \
++    "FMOD_Studio_EventInstance_SetParameterByNameWithLabel", \
++    "FMOD_Studio_EventInstance_SetParametersByIDs", \
++    "FMOD_Studio_System_GetCoreSystem", \
++    "FMOD_Studio_System_GetMemoryUsage", \
++    "FMOD_Studio_System_GetParameterByID", \
++    "FMOD_Studio_System_GetParameterByName", \
++    "FMOD_Studio_System_GetParameterDescriptionByID", \
++    "FMOD_Studio_System_GetParameterDescriptionByName", \
++    "FMOD_Studio_System_GetParameterDescriptionCount", \
++    "FMOD_Studio_System_GetParameterDescriptionList", \
++    "FMOD_Studio_System_GetParameterLabelByID", \
++    "FMOD_Studio_System_GetParameterLabelByName", \
++    "FMOD_Studio_System_SetParameterByID", \
++    "FMOD_Studio_System_SetParameterByIDWithLabel", \
++    "FMOD_Studio_System_SetParameterByName", \
++    "FMOD_Studio_System_SetParameterByNameWithLabel", \
++    "FMOD_Studio_System_SetParametersByIDs", \
++    "FMOD5_DSP_SetCallback", \
++    "FMOD_Studio_EventInstance_GetSystem", \
+ 
+diff --git a/setup-rs/crates/fmod/src/bank.rs b/setup-rs/crates/fmod/src/bank.rs
+index 8bf9942..42a9615 100644
+--- a/setup-rs/crates/fmod/src/bank.rs
++++ b/setup-rs/crates/fmod/src/bank.rs
+@@ -10,8 +10,8 @@ use crate::rd::{Rd, Result};
+ pub type Guid = [u8; 16];
+ pub const ZERO: Guid = [0; 16];
+ 
+-/// The bank format versions this reader knows.
+-pub const VERSIONS: &[u32] = &[0x67];
++/// The bank format versions this reader knows (0x67 = FMOD 1.10, 0x8c..=0x8e = FMOD 2.02, 0x92 = FMOD 2.03).
++pub const VERSIONS: &[u32] = &[0x67, 0x8c, 0x8d, 0x8e, 0x92];
+ 
+ pub fn hex(g: &Guid) -> String {
+     g.iter().map(|b| format!("{b:02x}")).collect()
+@@ -31,6 +31,8 @@ pub struct Event {
+     pub steal: i32,
+     pub cooldown: f32,
+     pub flags: u32,
++    pub non_master_tracks: Vec<Guid>,
++    pub event_triggered: Vec<Guid>,
+     pub user_float: Vec<(String, f32)>,
+     pub user_string: Vec<(String, String)>,
+ }
+@@ -91,12 +93,14 @@ pub struct Layout {
+     pub param: Guid,
+     pub event: Guid,
+     pub boxes: Vec<(Guid, f32, f32)>,
++    pub instruments: Vec<Guid>,
+     pub controllers: Vec<Guid>,
+ }
+ 
+ #[derive(Clone, Debug, Default)]
+ pub struct Param {
+     pub id: Guid,
++    pub flags: u32,
+     pub kind: u32,
+     pub name: String,
+     pub min: f32,
+@@ -105,6 +109,7 @@ pub struct Param {
+     pub velocity: f32,
+     pub seek_up: f32,
+     pub seek_down: f32,
++    pub labels: Vec<String>,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq)]
+@@ -134,6 +139,7 @@ pub struct InstBody {
+     pub steal: i32,
+     pub left_trim: u32,
+     pub seek_pct: f32,
++    pub cond: Vec<(Guid, f32, f32)>,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -171,6 +177,7 @@ pub struct Bus {
+     pub pitch: f32,
+     pub pre: Vec<Guid>,
+     pub post: Vec<Guid>,
++    pub vcas: Vec<Guid>,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -241,6 +248,7 @@ pub struct Bank {
+     pub insts: HashMap<Guid, Inst>,
+     pub wavs: HashMap<Guid, Wav>,
+     pub buses: HashMap<Guid, Bus>,
++    pub vcas: HashMap<Guid, Vec<Guid>>,
+     pub effects: HashMap<Guid, Effect>,
+     pub controllers: HashMap<Guid, Controller>,
+     pub curves: Vec<Curve>,
+@@ -305,6 +313,43 @@ fn guids(r: &mut Rd) -> Result<Vec<Guid>> {
+     r.list(|r| r.guid())
+ }
+ 
++/// FMOD >= 0x82 evaluator bytecode list (parameter range conditions):
++///   u32 byte_size, then tokens: lower byte 0..3 / 0x12 / 0x30 (0 bytes), 0x10 (u32),
++///   0x11 (parameter Guid), 0x20 (f32 min, f32 max).
++fn evaluators(r: &mut Rd) -> Result<Vec<(Guid, f32, f32)>> {
++    let total = r.i32()?;
++    if total <= 0 {
++        return Ok(Vec::new());
++    }
++    let end = r.p.checked_add(total as usize).filter(|&e| e <= r.b.len()).ok_or("evaluator list past chunk")?;
++    let mut out = Vec::new();
++    let mut last_param: Option<Guid> = None;
++    while r.p < end {
++        let raw = r.u32()?;
++        match raw & 0xff {
++            0 | 1 | 2 | 3 | 0x12 | 0x30 => {}
++            0x10 => {
++                r.u32()?;
++            }
++            0x11 => {
++                last_param = Some(r.guid()?);
++            }
++            0x20 => {
++                let mn = r.f32()?;
++                let mx = r.f32()?;
++                if let Some(p) = last_param.take() {
++                    out.push((p, mn, mx));
++                }
++            }
++            t => return Err(format!("unknown evaluator type {t:#x} (raw {raw:#x})")),
++        }
++    }
++    if r.p != end {
++        return Err(format!("evaluator overrun ({} != {end})", r.p));
++    }
++    Ok(out)
++}
++
+ /// The bank's version (FMT chunk), or an error for a file that is not an FMOD Studio bank.
+ pub fn version(d: &[u8]) -> Result<u32> {
+     if d.len() < 28 || &d[0..4] != b"RIFF" || &d[8..12] != b"FEV " || &d[12..16] != b"FMT " {
+@@ -354,18 +399,49 @@ pub fn parse(d: &[u8]) -> Result<Bank> {
+                     e.steal = r.i32()?;
+                     e.cooldown = r.f32()?;
+                     e.flags = r.u32()?;
++                    if version >= 0x6b {
++                        e.non_master_tracks = guids(&mut r)?;
++                    }
++                    if version >= 0x76 {
++                        r.list(|r| {
++                            r.u32()?;
++                            r.u32()
++                        })?;
++                    }
++                    if version >= 0x83 {
++                        e.event_triggered = guids(&mut r)?;
++                    }
++                    if version >= 0x89 {
++                        r.f32()?; // min distance
++                        r.f32()?; // max distance
++                    }
+                     let id = e.id;
+                     b.events.insert(id, e);
+                     Some((id, c.id))
+                 }
+                 b"TLNB" => {
+                     let id = r.guid()?;
+-                    r.guid()?; // (the event, before 0x6d)
++                    if version < 0x6d {
++                        r.guid()?; // (the event, before 0x6d)
++                    }
+                     let mut t = Timeline { id, ..Default::default() };
+                     t.async_boxes = r.list(tbox)?;
+                     t.locked = r.list(tbox)?;
+-                    r.list(|r| r.u32())?;
+-                    t.markers = r.vlist(|r| Ok(Marker { id: r.guid()?, pos: r.u32()?, name: r.string()? }))?;
++                    if version < 0x84 {
++                        r.list(|r| r.u32())?;
++                    } else {
++                        r.vlist(|r| {
++                            r.u32()?; // sustain point position
++                            evaluators(r)
++                        })?;
++                    }
++                    t.markers = r.vlist(|r| {
++                        let m = Marker { id: r.guid()?, pos: r.u32()?, name: r.string()? };
++                        if version >= 0x79 {
++                            r.u32()?; // marker region length
++                        }
++                        Ok(m)
++                    })?;
+                     t.tempo = r.list(|r| {
+                         r.guid()?;
+                         let sig = r.u64()?;
+@@ -378,12 +454,18 @@ pub fn parse(d: &[u8]) -> Result<Bank> {
+                 }
+                 b"TRNB" => {
+                     let mut t = Transition { id: r.guid()?, dest: r.guid()?, start: r.u32()?, end: r.u32()?, ..Default::default() };
+-                    t.cond = r.list(|r| Ok((r.guid()?, r.f32()?, r.f32()?)))?;
++                    if version < 0x82 {
++                        t.cond = r.list(|r| Ok((r.guid()?, r.f32()?, r.f32()?)))?;
++                    } else {
++                        t.cond = evaluators(&mut r)?;
++                    }
+                     t.quant = quant(&mut r)?;
+                     t.chance = r.f32()?;
+                     t.flags = r.u32()?;
+-                    r.u8()?;
+-                    r.u8()?;
++                    if version < 0x7f {
++                        r.u8()?;
++                        r.u8()?;
++                    }
+                     // a transition region lies inside its timeline's LIST
+                     if let Some(tl) = owner.iter().rev().find(|o| &o.2 == b"TLNB").and_then(|o| b.timelines.get_mut(&o.1)) {
+                         tl.transitions.push(t);
+@@ -409,24 +491,40 @@ pub fn parse(d: &[u8]) -> Result<Bank> {
+                     None
+                 }
+                 b"PMLB" => {
+-                    let mut l = Layout { id: r.guid()?, param: r.guid()?, event: r.guid()?, ..Default::default() };
+-                    l.boxes = r.list(|r| Ok((r.guid()?, r.f32()?, r.f32()?)))?;
+-                    let id = l.id;
++                    let id = r.guid()?;
++                    let param = r.guid()?;
++                    let event = if version < 0x6d { r.guid()? } else { ZERO };
++                    let mut l = Layout { id, param, event, ..Default::default() };
++                    if version >= 0x82 {
++                        l.instruments = guids(&mut r)?;
++                        r.u32()?; // flags
++                    } else {
++                        l.boxes = r.list(|r| Ok((r.guid()?, r.f32()?, r.f32()?)))?;
++                    }
+                     b.layouts.push(l);
+                     Some((id, c.id))
+                 }
+                 b"PRMB" => {
+                     let id = r.guid()?;
+-                    r.u8()?;
+-                    let mut p = Param { id, kind: r.u32()?, name: r.string()?, ..Default::default() };
++                    let flags = if version >= 0x70 { r.u32()? } else { r.u8()? as u32 };
++                    let mut p = Param { id, flags, kind: r.u32()?, name: r.string()?, ..Default::default() };
+                     p.min = r.f32()?;
+                     p.max = r.f32()?;
+                     p.default = r.f32()?;
+                     p.velocity = r.f32()?;
+-                    p.seek_up = r.f32()?;
+-                    r.u8()?;
+-                    p.seek_down = r.f32()?;
+-                    r.u8()?;
++                    if version < 0x92 {
++                        p.seek_up = r.f32()?;
++                        if version < 0x70 {
++                            r.u8()?;
++                        }
++                        p.seek_down = r.f32()?;
++                        if version <= 0x6f {
++                            r.u8()?;
++                        }
++                    }
++                    if version >= 0x8b {
++                        p.labels = r.vlist(|r| r.string())?;
++                    }
+                     b.params.insert(id, p);
+                     Some((id, c.id))
+                 }
+@@ -436,11 +534,27 @@ pub fn parse(d: &[u8]) -> Result<Bank> {
+                         b"WAIB" => InstKind::Wave { wav: r.guid()? },
+                         b"MUIB" => InstKind::Multi,
+                         b"PRIB" => InstKind::Programmer { name: r.string()? },
+-                        b"EVIB" => InstKind::Event { event: r.guid()? },
+-                        b"SPIB" => InstKind::Scatterer,
+-                        b"SIIB" => InstKind::Other("silence"),
+-                        b"EFIB" => InstKind::Other("effect"),
+-                        _ => InstKind::Other("command"),
++                        b"EVIB" => {
++                            let event = r.guid()?;
++                            r.p = r.b.len(); // snapshot intensity + parameter stubs
++                            InstKind::Event { event }
++                        }
++                        b"SPIB" => {
++                            r.p = r.b.len();
++                            InstKind::Scatterer
++                        }
++                        b"SIIB" => {
++                            r.p = r.b.len();
++                            InstKind::Other("silence")
++                        }
++                        b"EFIB" => {
++                            r.p = r.b.len();
++                            InstKind::Other("effect")
++                        }
++                        _ => {
++                            r.p = r.b.len();
++                            InstKind::Other("command")
++                        }
+                     };
+                     b.insts.insert(id, Inst { id, kind, body: None, playlist: None });
+                     Some((id, c.id))
+@@ -459,7 +573,11 @@ pub fn parse(d: &[u8]) -> Result<Bank> {
+                 }
+                 b"INST" => {
+                     r.guid()?; // (the timeline it is on)
+-                    let mut i = InstBody { vol: r.f32()?, pitch: r.f32()?, loop_count: r.i32()?, flags: r.u8()?, ..Default::default() };
++                    let vol = r.f32()?;
++                    let pitch = r.f32()?;
++                    let loop_count = r.i32()?;
++                    let flags = if version >= 0x82 { r.u32()? as u8 } else { r.u8()? };
++                    let mut i = InstBody { vol, pitch, loop_count, flags, ..Default::default() };
+                     r.f32()?; // 3D offset distance
+                     i.chance = r.f32()?;
+                     i.delay = (r.f32()?, r.f32()?);
+@@ -473,6 +591,9 @@ pub fn parse(d: &[u8]) -> Result<Bank> {
+                     i.left_trim = r.u32()?;
+                     i.seek_pct = r.f32()?;
+                     r.f32()?; // auto pitch at minimum
++                    if version >= 0x82 {
++                        i.cond = evaluators(&mut r)?;
++                    }
+                     if let Some(x) = parent.and_then(|p| b.insts.get_mut(&p.0)) {
+                         x.body = Some(i);
+                     }
+@@ -494,29 +615,44 @@ pub fn parse(d: &[u8]) -> Result<Bank> {
+                         b"MBSB" => BusKind::Master,
+                         _ => BusKind::Return,
+                     };
+-                    b.buses.insert(id, Bus { id, kind, out, vol: 0.0, pitch: 0.0, pre: vec![], post: vec![] });
++                    b.buses.insert(id, Bus { id, kind, out, vol: 0.0, pitch: 0.0, pre: vec![], post: vec![], vcas: vec![] });
+                     Some((id, c.id))
+                 }
+                 b"BUS " => {
+-                    r.u8()?;
++                    if version >= 0x8c {
++                        r.u32()?;
++                    } else {
++                        r.u8()?;
++                    }
+                     r.u32()?;
+                     let pre = guids(&mut r)?;
+                     let post = guids(&mut r)?;
+                     r.u16()?;
+                     let vol = r.f32()?;
+                     let pitch = r.f32()?;
+-                    r.p = r.b.len(); // (polyphony, channel layouts: not used)
++                    let vcas = if version >= 0x6c { guids(&mut r)? } else { Vec::new() };
++                    r.p = r.b.len(); // (polyphony, channel layouts, port type: not used)
+                     if let Some(x) = parent.and_then(|p| b.buses.get_mut(&p.0)) {
+                         x.vol = vol;
+                         x.pitch = pitch;
+                         x.pre = pre;
+                         x.post = post;
++                        x.vcas = vcas;
+                     }
+                     None
+                 }
++                b"VCAB" => {
++                    let id = r.guid()?;
++                    let strips = guids(&mut r)?;
++                    r.p = r.b.len();
++                    b.vcas.insert(id, strips);
++                    Some((id, c.id))
++                }
+                 b"BEFB" => {
+-                    let e = Effect { id: r.guid()?, dsp: r.u32()?, bypass: r.u8()? != 0 };
+-                    let id = e.id;
++                    let id = r.guid()?;
++                    let dsp = r.u32()?;
++                    let bypass = if r.left() >= 1 { r.u8()? != 0 } else { false };
++                    let e = Effect { id, dsp, bypass };
+                     b.effects.insert(id, e);
+                     Some((id, c.id))
+                 }
+@@ -533,18 +669,28 @@ pub fn parse(d: &[u8]) -> Result<Bank> {
+                     None
+                 }
+                 b"MODB" => {
+-                    r.u16()?;
++                    let hdr_sz = r.u16()? as usize;
+                     let id = r.guid()?;
+                     let owner = r.guid()?;
+                     let prop = r.i32()?;
+                     let t = r.i32()?;
+                     r.i32()?; // property type
++                    if hdr_sz > 44 {
++                        r.skip(hdr_sz - 44)?;
++                    }
+                     let kind = match t {
+                         0 => {
+                             let mut a = [0f32; 10];
+                             for x in a.iter_mut() {
+                                 *x = r.f32()?;
+                             }
++                            if version >= 0x74 {
++                                r.f32()?; // FinalValue
++                                // FMOD 2.0+ stores AHDSR attack/hold/decay/release in milliseconds; convert to seconds for fmplay
++                                for t in &mut a[3..7] {
++                                    *t *= 0.001;
++                                }
++                            }
+                             ModKind::Ahdsr(a)
+                         }
+                         1 => ModKind::Random(r.f32()?),
+@@ -568,6 +714,9 @@ pub fn parse(d: &[u8]) -> Result<Bank> {
+                             Ok(t[0] as u32 | (t[1] as u32) << 8 | (t[2] as u32) << 16)
+                         })
+                         .collect::<Result<Vec<_>>>()?;
++                    if version >= 0x7c && r.left() >= 4 {
++                        r.u32()?;
++                    }
+                     b.sound_table = Some(SoundTable { sound_bank, keys, index });
+                     None
+                 }
+diff --git a/setup-rs/crates/fmod/src/fsb.rs b/setup-rs/crates/fmod/src/fsb.rs
+index 1d0b6c9..ee0a4bd 100644
+--- a/setup-rs/crates/fmod/src/fsb.rs
++++ b/setup-rs/crates/fmod/src/fsb.rs
+@@ -136,6 +136,49 @@ pub struct Setup {
+     pub parsed: HashMap<u32, (IdentHeader, SetupHeader)>,
+ }
+ 
++/// PE32 / PE32+ (Windows DLL): a virtual address to a file offset.
++fn pe_offset(lib: &[u8], va: u64) -> Option<usize> {
++    if lib.len() < 0x40 || &lib[0..2] != b"MZ" {
++        return None;
++    }
++    let pe = u32::from_le_bytes(lib[0x3c..0x40].try_into().ok()?) as usize;
++    if lib.get(pe..pe + 4)? != b"PE\0\0" {
++        return None;
++    }
++    let num_sec = u16::from_le_bytes(lib.get(pe + 6..pe + 8)?.try_into().ok()?) as usize;
++    let opt_sz = u16::from_le_bytes(lib.get(pe + 20..pe + 22)?.try_into().ok()?) as usize;
++    let opt = pe + 24;
++    let magic = u16::from_le_bytes(lib.get(opt..opt + 2)?.try_into().ok()?);
++    let image_base = match magic {
++        0x20b => u64::from_le_bytes(lib.get(opt + 24..opt + 32)?.try_into().ok()?),
++        0x10b => u32::from_le_bytes(lib.get(opt + 28..opt + 32)?.try_into().ok()?) as u64,
++        _ => return None,
++    };
++    let rva = va.checked_sub(image_base)?;
++    let sec_off = opt + opt_sz;
++    for i in 0..num_sec {
++        let s = lib.get(sec_off + i * 40..sec_off + (i + 1) * 40)?;
++        let vaddr = u32::from_le_bytes(s[12..16].try_into().ok()?) as u64;
++        let rsize = u32::from_le_bytes(s[16..20].try_into().ok()?) as u64;
++        let rptr = u32::from_le_bytes(s[20..24].try_into().ok()?) as u64;
++        if rva >= vaddr && rva < vaddr + rsize {
++            return Some((rva - vaddr + rptr) as usize);
++        }
++    }
++    None
++}
++
++fn crc32_ieee(data: &[u8]) -> u32 {
++    let mut c = 0xffff_ffffu32;
++    for &b in data {
++        c ^= b as u32;
++        for _ in 0..8 {
++            c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
++        }
++    }
++    !c
++}
++
+ /// ELF: a virtual address to a file offset (its PT_LOAD segment).
+ fn elf_offset(lib: &[u8], va: u64) -> Option<usize> {
+     if lib.len() < 64 || &lib[0..4] != b"\x7fELF" {
+@@ -170,7 +213,14 @@ fn elf_offset(lib: &[u8], va: u64) -> Option<usize> {
+ pub fn setup_headers(lib: &[u8], ids: &[(u32, u32)]) -> (HashMap<u32, Setup>, Vec<u32>) {
+     let mut found: HashMap<u32, Setup> = HashMap::new();
+     let mut missing = Vec::new();
+-    let is64 = lib.get(4) == Some(&2);
++    let is_pe = lib.len() >= 0x40 && &lib[0..2] == b"MZ";
++    let is64 = if is_pe {
++        let pe = u32::from_le_bytes(lib[0x3c..0x40].try_into().unwrap()) as usize;
++        lib.get(pe + 24..pe + 26).is_some_and(|m| m == [0x0b, 0x02])
++    } else {
++        lib.get(4) == Some(&2)
++    };
++    let va_to_off = |va: u64| if is_pe { pe_offset(lib, va) } else { elf_offset(lib, va) };
+     let word = |o: usize| -> Option<u64> {
+         if is64 {
+             lib.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+@@ -194,7 +244,52 @@ pub fn setup_headers(lib: &[u8], ids: &[(u32, u32)]) -> (HashMap<u32, Setup>, Ve
+         while let Some(i) = lib[at..].windows(4).position(|w| w == pat) {
+             let o = at + i;
+             at = o + 1;
+-            let Some(fo) = word(o + 4).and_then(|p| elf_offset(lib, p)) else { continue };
++            // FMOD 2.02 64-bit table entry (32 bytes, 8-byte aligned):
++            //   +0: ptr0 (full header if base_ptr == 0, else patch bytes)
++            //   +8: total_len
++            //  +12: crc32 id  (== o)
++            //  +16: base_ptr (shared \x05vorbis prefix, or 0)
++            //  +24: patch_off
++            //  +28: patch_len
++            if is64 && o >= 12 && o + 20 <= lib.len() {
++                if let (Some(ptr0), Some(total_len), Some(base_ptr), Some(patch_off), Some(patch_len)) =
++                    (word(o - 12), u32at(o - 4), word(o + 4), u32at(o + 12), u32at(o + 16))
++                {
++                    if (16..=65536).contains(&total_len) {
++                        if let Some(fo0) = va_to_off(ptr0) {
++                            let cand: Option<Vec<u8>> = if base_ptr == 0 {
++                                lib.get(fo0..fo0 + total_len).map(|s| s.to_vec())
++                            } else if let Some(fob) = va_to_off(base_ptr) {
++                                if let (Some(base), Some(patch)) = (lib.get(fob..fob + total_len), lib.get(fo0..fo0 + patch_len)) {
++                                    if patch_off + patch_len <= total_len {
++                                        let mut v = base.to_vec();
++                                        v[patch_off..patch_off + patch_len].copy_from_slice(patch);
++                                        Some(v)
++                                    } else {
++                                        None
++                                    }
++                                } else {
++                                    None
++                                }
++                            } else {
++                                None
++                            };
++                            if let Some(hdr) = cand {
++                                if hdr.starts_with(b"\x05vorbis") && crc32_ieee(&hdr) == id {
++                                    if let Ok(p) = parse_setup(&hdr, channels) {
++                                        let mut parsed = HashMap::new();
++                                        parsed.insert(channels, p);
++                                        hit = Some(Setup { bytes: hdr, parsed });
++                                        break;
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++            // FMOD 1.10 table layout: id (u32), ptr to \x05vorbis
++            let Some(fo) = word(o + 4).and_then(&va_to_off) else { continue };
+             let Some(rest) = lib.get(fo..) else { continue };
+             if !rest.starts_with(b"\x05vorbis") {
+                 continue;
+diff --git a/setup-rs/crates/fmod/src/lib.rs b/setup-rs/crates/fmod/src/lib.rs
+index 19a2c9c..1d71176 100644
+--- a/setup-rs/crates/fmod/src/lib.rs
++++ b/setup-rs/crates/fmod/src/lib.rs
+@@ -92,7 +92,7 @@ fn g(x: &Guid) -> Value {
+ /// The game's FMOD library: the file, or `libfmod.so` in the folder, or in the `Plugins` folder
+ /// nearest above the banks (any architecture below it).
+ pub fn find_lib(banks: &Path, given: Option<&Path>) -> Option<PathBuf> {
+-    let names = ["libfmod.so", "libfmodL.so"];
++    let names = ["libfmod.so", "libfmodL.so", "fmodstudio.dll", "fmod.dll", "fmodstudioL.dll", "fmodL.dll"];
+     let in_dir = |d: &Path| -> Option<PathBuf> {
+         for n in names {
+             let p = d.join(n);
+@@ -203,6 +203,30 @@ impl Conv<'_> {
+                     }
+                 }
+             }
++            for bx in t.async_boxes.iter().chain(&t.locked) {
++                if let Some(it) = b.insts.get(&bx.inst) {
++                    if let Some(body) = &it.body {
++                        for c in &body.cond {
++                            if !params.contains(&c.0) && b.params.contains_key(&c.0) {
++                                params.push(c.0);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        for l in &lays {
++            for ig in &l.instruments {
++                if let Some(it) = b.insts.get(ig) {
++                    if let Some(body) = &it.body {
++                        for c in &body.cond {
++                            if !params.contains(&c.0) && b.params.contains_key(&c.0) {
++                                params.push(c.0);
++                            }
++                        }
++                    }
++                }
++            }
+         }
+         let pidx = |p: &Guid, params: &Vec<Guid>| params.iter().position(|x| x == p).map(|i| i as i64).unwrap_or(-1);
+         o.insert(
+@@ -231,6 +255,12 @@ impl Conv<'_> {
+                     if p.kind != 0 {
+                         m.insert("kind".into(), json!(p.kind));
+                     }
++                    if p.flags != 0 {
++                        m.insert("flags".into(), json!(p.flags));
++                    }
++                    if !p.labels.is_empty() {
++                        m.insert("labels".into(), json!(p.labels));
++                    }
+                     Value::Object(m)
+                 })
+                 .collect::<Vec<_>>()),
+@@ -243,15 +273,13 @@ impl Conv<'_> {
+             list.iter().filter_map(|x| { let i = add(&x.inst, this, insts, inst_ix); (i >= 0).then(|| json!([i, x.start, x.len])) }).collect()
+         };
+         let mut len = 0u32;
++        let mut a = Vec::new();
+         if let Some(t) = tl {
+-            let a = boxes(&t.async_boxes, self, &mut insts, &mut inst_ix);
++            a = boxes(&t.async_boxes, self, &mut insts, &mut inst_ix);
+             let l = boxes(&t.locked, self, &mut insts, &mut inst_ix);
+             for x in t.async_boxes.iter().chain(&t.locked) {
+                 len = len.max(x.start.saturating_add(x.len));
+             }
+-            if !a.is_empty() {
+-                o.insert("async".into(), json!(a));
+-            }
+             if !l.is_empty() {
+                 o.insert("locked".into(), json!(l));
+             }
+@@ -293,12 +321,25 @@ impl Conv<'_> {
+                 o.insert("jumps".into(), json!(jumps));
+             }
+         }
++        // FMOD 2.02 Action Sheet instruments (EventTriggeredInstruments): fire at t=0
++        for ig in &e.event_triggered {
++            let i = add(ig, self, &mut insts, &mut inst_ix);
++            if i >= 0 {
++                a.push(json!([i, 0, 48000]));
++                len = len.max(48000);
++            }
++        }
++        if !a.is_empty() {
++            o.insert("async".into(), json!(a));
++        }
+         // a sheet's box: an instrument on the parameter's axis (start, length); an instrument that is
+         // also on the timeline takes it as a condition instead (format 0x67: the timeline triggers
+-        // it only while the parameter is in [start, start + length])
++        // it only while the parameter is in [start, start + length]; format >= 0x82: parameter sheet
++        // instruments are listed in l.instruments and carry their range in body.cond evaluators)
+         let on_timeline: HashSet<Guid> = tl.map(|t| t.async_boxes.iter().chain(&t.locked).map(|x| x.inst).collect()).unwrap_or_default();
+         let mut sheets = Vec::new();
+         let mut conds: HashMap<usize, Vec<Value>> = HashMap::new();
++        let mut sheet_covered: HashSet<(Guid, Guid)> = HashSet::new();
+         for l in &lays {
+             let mut bx = Vec::new();
+             for x in &l.boxes {
+@@ -312,10 +353,52 @@ impl Conv<'_> {
+                     bx.push(json!([i, num(x.1), num(x.2)]));
+                 }
+             }
++            for ig in &l.instruments {
++                let i = add(ig, self, &mut insts, &mut inst_ix);
++                if i < 0 {
++                    continue;
++                }
++                let ranges: Vec<(f32, f32)> = b
++                    .insts
++                    .get(ig)
++                    .and_then(|it| it.body.as_ref())
++                    .map(|body| body.cond.iter().filter(|c| c.0 == l.param).map(|c| (c.1, c.2)).collect())
++                    .unwrap_or_default();
++                if ranges.is_empty() {
++                    if !on_timeline.contains(ig) {
++                        if let Some(p) = b.params.get(&l.param) {
++                            bx.push(json!([i, num(p.min), num(p.max - p.min)]));
++                        }
++                    }
++                } else {
++                    sheet_covered.insert((*ig, l.param));
++                    for (mn, mx) in ranges {
++                        if on_timeline.contains(ig) {
++                            conds.entry(i as usize).or_default().push(json!([pidx(&l.param, &params), num(mn), num(mx)]));
++                        } else {
++                            bx.push(json!([i, num(mn), num(mx - mn)]));
++                        }
++                    }
++                }
++            }
+             if !bx.is_empty() {
+                 sheets.push(json!([pidx(&l.param, &params), bx]));
+             }
+         }
++        // Any remaining FMOD 2.02 instrument trigger conditions (body.cond evaluators)
++        for (ig, &ix) in &inst_ix {
++            if let Some(body) = b.insts.get(ig).and_then(|it| it.body.as_ref()) {
++                for &(pg, mn, mx) in &body.cond {
++                    if sheet_covered.contains(&(*ig, pg)) {
++                        continue;
++                    }
++                    let pi = pidx(&pg, &params);
++                    if pi >= 0 {
++                        conds.entry(ix).or_default().push(json!([pi, num(mn), num(mx)]));
++                    }
++                }
++            }
++        }
+         for (i, c) in conds {
+             if let Some(Value::Object(m)) = insts.get_mut(i) {
+                 m.insert("if".into(), json!(c));
+@@ -540,7 +623,7 @@ pub fn run(banks: &Path, out: &Path, opts: &Opts, log: &mut dyn FnMut(&str)) ->
+         return Err(Error::Unsupported(format!("banks of a format this converter does not read ({}); the port stays silent", unsupported.join(", "))));
+     }
+     for u in unsupported {
+-        sum.problems.push(format!("{u}: not read (the converter reads 0x67)"));
++        sum.problems.push(format!("{u}: not read (the converter reads 0x67, 0x8c-0x8e)"));
+     }
+     Ok(sum)
+ }
